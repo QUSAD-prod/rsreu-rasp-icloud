@@ -54,6 +54,7 @@ Caddyfile портфолио. Пошаговая инструкция — в DEP
 git clone <ваш-репозиторий> /opt/rsreu-rasp-icloud && cd /opt/rsreu-rasp-icloud
 cp .env.example .env
 nano .env                      # ADMIN_PASSWORD обязательно; остальное уже настроено
+mkdir -p data && chown 1000:1000 data   # контейнер работает под APP_UID:APP_GID
 docker compose up -d --build
 docker compose logs -f schedule
 # перечитать Caddyfile портфолио без простоя:
