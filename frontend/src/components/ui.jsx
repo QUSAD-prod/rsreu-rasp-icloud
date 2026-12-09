@@ -52,7 +52,7 @@ export const Badge = ({ tone = 'slate', children }) => {
     info: 'border-sky-400/30 bg-sky-400/15 text-sky-200',
     slate: 'border-white/15 bg-white/10 text-slate-200',
   }
-  return <span className={cx('badge', tones[tone])}>{children}</span>
+  return <span className={cx('badge whitespace-nowrap', tones[tone])}>{children}</span>
 }
 
 export const Spinner = ({ className = '' }) => (

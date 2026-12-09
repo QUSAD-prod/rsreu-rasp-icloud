@@ -82,6 +82,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/mirror", s.auth(s.mirror))
 	mux.HandleFunc("POST /api/mirror", s.auth(s.mirrorRun))
 	mux.HandleFunc("GET /api/events", s.auth(s.events))
+	mux.HandleFunc("GET /api/calendar", s.auth(s.calendar))
 	mux.HandleFunc("GET /api/runs", s.auth(s.runs))
 	mux.HandleFunc("GET /api/export/csv", s.auth(s.exportCSV))
 	mux.HandleFunc("GET /api/subscriptions", s.auth(s.subscriptions))

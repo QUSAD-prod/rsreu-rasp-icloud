@@ -1,45 +1,89 @@
-import { useCallback, useEffect, useState } from 'react'
-import { api, exportUrl, fmtDate, toast } from '../lib/api'
-import { Badge, Button, Card, Empty, Field, Icon, Input, Select, Toggle } from '../components/ui'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { AnimatePresence, motion } from 'framer-motion'
+import { api, exportUrl, fmtDate, fmtGroup, toast } from '../lib/api'
+import { Badge, Button, Card, Empty, Field, Icon, Input, Select, Spinner, Toggle } from '../components/ui'
 
 const PAGE = 50
+const WD = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс']
+const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+const monthTitle = (d) => {
+  const s = d.toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' })
+  return s.charAt(0).toUpperCase() + s.slice(1)
+}
 
 export default function Archive() {
-  const [f, setF] = useState({ from: '', to: '', q: '', kind: '', removed: false, faculty: '', group: '' })
-  const [page, setPage] = useState(0)
-  const [data, setData] = useState({ items: [], total: 0 })
+  const [f, setF] = useState({ q: '', kind: '', removed: false, faculty: '', group: '' })
+  const [month, setMonth] = useState(() => { const d = new Date(); return new Date(d.getFullYear(), d.getMonth(), 1) })
+  const [days, setDays] = useState({})
+  const [total, setTotal] = useState(0)
   const [busy, setBusy] = useState(false)
   const [faculties, setFaculties] = useState([])
   const [groups, setGroups] = useState([])
+  const [drawer, setDrawer] = useState(null) // iso date
+  const [dPage, setDPage] = useState(0)
+  const [dData, setDData] = useState({ items: [], total: 0 })
 
   useEffect(() => {
     api('/api/catalog').then((d) => setFaculties(d.faculties || [])).catch(() => {})
   }, [])
 
   const pickFaculty = async (fac) => {
-    setPage(0)
     setF((p) => ({ ...p, faculty: fac, group: '' }))
     setGroups([])
     if (!fac) return
-    try {
-      const d = await api('/api/catalog?faculty=' + fac)
-      setGroups(d.groups || [])
-    } catch (e) { toast(e.message, 'bad') }
+    try { setGroups((await api('/api/catalog?faculty=' + fac)).groups || []) }
+    catch (e) { toast(e.message, 'bad') }
   }
 
+  const range = useMemo(() => {
+    const from = iso(month)
+    const to = iso(new Date(month.getFullYear(), month.getMonth() + 1, 0))
+    return { from, to }
+  }, [month])
+
   const params = useCallback(() => ({
-    from: f.from, to: f.to, q: f.q, kind: f.kind, faculty: f.faculty, group: f.group,
-    removed: f.removed ? '1' : '', limit: PAGE, offset: page * PAGE,
-  }), [f, page])
+    ...range, q: f.q, kind: f.kind, faculty: f.faculty, group: f.group,
+    removed: f.removed ? '1' : '',
+  }), [range, f])
 
   const load = useCallback(async () => {
     setBusy(true)
-    try { setData(await api('/api/events?' + new URLSearchParams(params()))) }
-    catch (e) { toast(e.message, 'bad') } finally { setBusy(false) }
+    try {
+      const d = await api('/api/calendar?' + new URLSearchParams(params()))
+      const map = {}
+      for (const day of d.days || []) map[day.date] = day
+      setDays(map); setTotal(d.total)
+    } catch (e) { toast(e.message, 'bad') } finally { setBusy(false) }
   }, [params])
 
   useEffect(() => { const t = setTimeout(load, 250); return () => clearTimeout(t) }, [load])
-  const set = (k) => (v) => { setPage(0); setF((p) => ({ ...p, [k]: v })) }
+
+  const loadDrawer = useCallback(async () => {
+    if (!drawer) return
+    try {
+      setDData(await api('/api/events?' + new URLSearchParams({
+        ...params(), from: drawer, to: drawer, limit: PAGE, offset: dPage * PAGE,
+      })))
+    } catch (e) { toast(e.message, 'bad') }
+  }, [drawer, dPage, params])
+
+  useEffect(() => { loadDrawer() }, [loadDrawer])
+
+  const openDay = (date) => { setDrawer(date); setDPage(0) }
+  const set = (k) => (v) => setF((p) => ({ ...p, [k]: v }))
+  const shift = (n) => setMonth((m) => new Date(m.getFullYear(), m.getMonth() + n, 1))
+
+  const cells = useMemo(() => {
+    const first = new Date(month)
+    const lead = (first.getDay() + 6) % 7
+    const count = new Date(month.getFullYear(), month.getMonth() + 1, 0).getDate()
+    const out = Array(lead).fill(null)
+    for (let d = 1; d <= count; d++) out.push(iso(new Date(month.getFullYear(), month.getMonth(), d)))
+    while (out.length % 7) out.push(null)
+    return out
+  }, [month])
+
+  const today = iso(new Date())
 
   return (
     <div className="space-y-5">
@@ -48,13 +92,15 @@ export default function Archive() {
           <div>
             <h1 className="text-2xl font-semibold tracking-tight text-white">Архив расписания</h1>
             <p className="mt-1 text-sm text-slate-400">
-              Найдено {data.total} записей — зеркало всех факультетов и групп, хранится навсегда, включая снятые пары
+              {total} записей в диапазоне — зеркало всех факультетов и групп, хранится навсегда
             </p>
           </div>
-          <a className="btn-ghost" href={exportUrl(params())}><Icon name="download" /> CSV по фильтру</a>
+          <a className="btn-ghost" href={exportUrl({ q: f.q, kind: f.kind, faculty: f.faculty, group: f.group, removed: f.removed ? '1' : '' })}>
+            <Icon name="download" /> CSV по фильтру
+          </a>
         </div>
 
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
           <Field label="Факультет">
             <Select value={f.faculty} onChange={(e) => pickFaculty(e.target.value)}>
               <option value="">все</option>
@@ -62,14 +108,11 @@ export default function Archive() {
             </Select>
           </Field>
           <Field label="Группа">
-            <Select value={f.group} disabled={!f.faculty}
-              onChange={(e) => { setPage(0); setF((p) => ({ ...p, group: e.target.value })) }}>
+            <Select value={f.group} disabled={!f.faculty} onChange={(e) => set('group')(e.target.value)}>
               <option value="">{f.faculty ? 'все' : '—'}</option>
               {groups.map((g) => <option key={g.value} value={g.value}>{g.label}</option>)}
             </Select>
           </Field>
-          <Field label="С даты"><Input type="date" className="input" value={f.from} onChange={(e) => set('from')(e.target.value)} /></Field>
-          <Field label="По дату"><Input type="date" className="input" value={f.to} onChange={(e) => set('to')(e.target.value)} /></Field>
           <Field label="Поиск">
             <Input placeholder="предмет, преподаватель, аудитория" value={f.q} onChange={(e) => set('q')(e.target.value)} />
           </Field>
@@ -79,60 +122,96 @@ export default function Archive() {
               {['Лек', 'Лаб', 'Упр', 'Конс', 'Экз', 'Зач'].map((k) => <option key={k}>{k}</option>)}
             </Select>
           </Field>
-        </div>
-        <div className="mt-4 flex flex-wrap items-center gap-4">
-          <Toggle checked={f.removed} onChange={set('removed')} label="показывать снятые/перенесённые" />
-          <Button onClick={() => { setF({ from: '', to: '', q: '', kind: '', removed: true, faculty: '', group: '' }); setGroups([]); setPage(0) }}>
-            Весь архив
-          </Button>
+          <div className="flex items-end pb-2">
+            <Toggle checked={f.removed} onChange={set('removed')} label="снятые пары" />
+          </div>
         </div>
       </Card>
 
-      <Card className="!p-0 overflow-hidden">
-        <div className="max-h-[65vh] overflow-auto">
-          <table className="w-full border-collapse">
-            <thead>
-              <tr>
-                {['Дата', 'Время', 'Тип', 'Предмет', 'Преподаватель', 'Место', 'Группа', 'Статус'].map((h) => (
-                  <th key={h} className="th">{h}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {data.items.map((e) => (
-                <tr key={e.id} className="border-t border-white/5 transition hover:bg-white/[.06]">
-                  <td className="td whitespace-nowrap">
-                    <div className="text-white">{e.date}</div>
-                    <div className="text-xs text-slate-500">{fmtDate(e.date)}</div>
-                  </td>
-                  <td className="td whitespace-nowrap">{e.start}–{e.end}</td>
-                  <td className="td">{e.kind && <Badge tone="info">{e.kind}</Badge>}</td>
-                  <td className="td">
-                    <div className="font-medium text-white">{e.subject}</div>
-                    {e.subgroup && <div className="text-xs text-slate-400">подгруппа {e.subgroup}</div>}
-                  </td>
-                  <td className="td">{e.teacher || '—'}</td>
-                  <td className="td whitespace-nowrap">{e.room || '—'}</td>
-                  <td className="td whitespace-nowrap text-xs text-slate-400">фак. {e.faculty}<br />id {e.group}</td>
-                  <td className="td">
-                    {e.active ? <Badge tone="ok">актуально</Badge>
-                      : <Badge tone="bad">снято {e.removed_at?.slice(0, 10)}</Badge>}
-                    {e.sequence > 0 && <div className="mt-1 text-xs text-slate-500">изменений: {e.sequence}</div>}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          {!busy && data.items.length === 0 && <Empty>Ничего не найдено</Empty>}
+      <Card className="!p-4 sm:!p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Button className="!px-3" onClick={() => shift(-1)}>←</Button>
+            <h2 className="min-w-44 text-center text-lg font-semibold tracking-tight text-white">{monthTitle(month)}</h2>
+            <Button className="!px-3" onClick={() => shift(1)}>→</Button>
+            <Button onClick={() => { const d = new Date(); setMonth(new Date(d.getFullYear(), d.getMonth(), 1)) }}>Сегодня</Button>
+          </div>
+          {busy && <Spinner />}
         </div>
-        <div className="flex items-center justify-between gap-3 border-t border-white/10 p-4">
-          <Button disabled={page === 0} onClick={() => setPage((p) => p - 1)}>← Назад</Button>
-          <span className="text-sm text-slate-400">
-            стр. {page + 1} из {Math.max(1, Math.ceil(data.total / PAGE))}
-          </span>
-          <Button disabled={(page + 1) * PAGE >= data.total} onClick={() => setPage((p) => p + 1)}>Вперёд →</Button>
+
+        <div className="grid grid-cols-7 gap-1.5">
+          {WD.map((w) => <div key={w} className="pb-1 text-center text-xs font-semibold uppercase tracking-wider text-slate-400">{w}</div>)}
+          {cells.map((date, i) => {
+            if (!date) return <div key={'x' + i} className="min-h-24 rounded-xl bg-white/[.02]" />
+            const day = days[date]
+            const isToday = date === today
+            return (
+              <button key={date} onClick={() => day && openDay(date)}
+                className={`min-h-24 rounded-xl border p-1.5 text-left align-top transition ${
+                  isToday ? 'border-accent/60 bg-accent/10' : 'border-white/10 bg-white/[.04] hover:bg-white/[.09]'
+                } ${day ? '' : 'opacity-60'}`}>
+                <div className="mb-1 flex items-center justify-between gap-1">
+                  <span className={`text-xs font-semibold ${isToday ? 'text-accent' : 'text-slate-300'}`}>{+date.slice(8)}</span>
+                  {day && <span className="rounded-full bg-white/10 px-1.5 text-[10px] text-slate-300">{day.total}</span>}
+                </div>
+                <div className="space-y-0.5">
+                  {(day?.items || []).map((e) => (
+                    <div key={e.id} className="truncate rounded-md bg-white/[.07] px-1 py-0.5 text-[10px] leading-tight text-slate-200">
+                      <span className="text-slate-400">{e.start}</span> {e.subject}
+                      <span className="text-slate-500"> · {fmtGroup(e)}</span>
+                    </div>
+                  ))}
+                  {day && day.total > day.items.length && (
+                    <div className="px-1 text-[10px] text-accent">+{day.total - day.items.length} ещё…</div>
+                  )}
+                </div>
+              </button>
+            )
+          })}
         </div>
+        {!busy && total === 0 && <Empty>В этом месяце записей нет</Empty>}
       </Card>
+
+      <AnimatePresence>
+        {drawer && (
+          <>
+            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+              className="fixed inset-0 z-40 bg-black/50" onClick={() => setDrawer(null)} />
+            <motion.aside initial={{ x: '100%' }} animate={{ x: 0 }} exit={{ x: '100%' }}
+              transition={{ type: 'spring', damping: 30, stiffness: 300 }}
+              className="glass fixed right-0 top-0 z-50 flex h-full w-full max-w-md flex-col p-5">
+              <div className="mb-4 flex items-center justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-semibold text-white">{fmtDate(drawer)}</h2>
+                  <p className="text-xs text-slate-400">{dData.total} записей за день</p>
+                </div>
+                <Button className="!px-3" onClick={() => setDrawer(null)}><Icon name="x" /></Button>
+              </div>
+              <div className="flex-1 space-y-2 overflow-auto">
+                {dData.items.length === 0 ? <Empty>Пусто</Empty> : dData.items.map((e) => (
+                  <div key={e.id} className="glass-soft p-3">
+                    <div className="flex items-center gap-2 text-sm">
+                      <span className="font-semibold text-white">{e.start}–{e.end}</span>
+                      {e.kind && <Badge tone="info">{e.kind}</Badge>}
+                      {!e.active && <Badge tone="bad">снято</Badge>}
+                      <span className="ml-auto shrink-0 whitespace-nowrap text-xs text-slate-400">{fmtGroup(e)}</span>
+                    </div>
+                    <div className="mt-1 text-sm font-medium text-white">{e.subject}</div>
+                    <div className="mt-0.5 text-xs text-slate-400">
+                      {[e.subgroup && `п.г. ${e.subgroup}`, e.teacher, e.room].filter(Boolean).join(' · ')}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <div className="mt-3 flex items-center justify-between gap-3 border-t border-white/10 pt-3">
+                <Button disabled={dPage === 0} onClick={() => setDPage((p) => p - 1)}>←</Button>
+                <span className="text-xs text-slate-400">стр. {dPage + 1} из {Math.max(1, Math.ceil(dData.total / PAGE))}</span>
+                <Button disabled={(dPage + 1) * PAGE >= dData.total} onClick={() => setDPage((p) => p + 1)}>→</Button>
+              </div>
+            </motion.aside>
+          </>
+        )}
+      </AnimatePresence>
     </div>
   )
 }

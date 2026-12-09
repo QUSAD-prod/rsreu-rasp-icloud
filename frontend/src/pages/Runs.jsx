@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { api, fmtDT, toast } from '../lib/api'
+import { api, fmtDT, fmtGroup, toast } from '../lib/api'
 import { Badge, Button, Card, Empty, Title, Toggle } from '../components/ui'
 
 const tone = (s) => s === 'success' ? 'ok' : s === 'partial' ? 'warn' : s === 'failed' ? 'bad' : 'info'
@@ -27,7 +27,7 @@ export default function Runs() {
             <div key={r.id} className="glass-soft p-4">
               <div className="flex flex-wrap items-center gap-3 text-sm">
                 <Badge tone={tone(r.status)}>{r.status}</Badge>
-                {r.group && <Badge tone="slate">гр. {r.group}</Badge>}
+                {r.group && <Badge tone="slate">{fmtGroup(r)}</Badge>}
                 <span className="text-white">{fmtDT(r.started_at)}</span>
                 <span className="text-slate-500">→ {fmtDT(r.finished_at)}</span>
                 <span className="badge">{r.trigger}</span>

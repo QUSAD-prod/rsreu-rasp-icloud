@@ -44,8 +44,8 @@ export default function Subscriptions() {
           {subs.map((sub) => (
             <div key={sub.id} className="glass-soft flex flex-wrap items-center gap-3 p-4">
               <div className="min-w-28">
-                <div className="text-sm font-semibold text-white">{sub.label || `id ${sub.group}`}</div>
-                <div className="text-xs text-slate-500">факультет {sub.faculty} · id {sub.group}</div>
+                <div className="text-sm font-semibold text-white">{sub.label || `(id: ${sub.group})`}</div>
+                <div className="text-xs text-slate-500">факультет {sub.faculty} · (id: {sub.group})</div>
               </div>
               <Badge tone="slate">{sub.events} событий</Badge>
               <div className="text-xs text-slate-400">

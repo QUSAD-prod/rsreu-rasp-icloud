@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { api, fmtDT, toast } from '../lib/api'
+import { api, fmtDT, fmtGroup, toast } from '../lib/api'
 import { Badge, Button, Card, Empty, Icon, Stat, Title } from '../components/ui'
 
 const eta = (sec) => {
@@ -108,7 +108,7 @@ export default function Dashboard() {
               <Badge tone={r.status === 'success' ? 'ok' : r.status === 'partial' ? 'warn' : r.status === 'failed' ? 'bad' : 'info'}>
                 {r.status}
               </Badge>
-              {r.group && <Badge tone="slate">гр. {r.group}</Badge>}
+              {r.group && <Badge tone="slate">{fmtGroup(r)}</Badge>}
               <span className="text-slate-300">{fmtDT(r.started_at)}</span>
               <span className="text-slate-500">({r.trigger})</span>
               <span className="ml-auto text-xs text-slate-400">

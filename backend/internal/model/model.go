@@ -168,6 +168,7 @@ type Event struct {
 	UID       string `json:"uid"`
 	Faculty   string `json:"faculty"`
 	Group     string `json:"group"`
+	Label     string `json:"label,omitempty"`
 	Date      string `json:"date"`
 	Start     string `json:"start"`
 	End       string `json:"end"`
@@ -188,6 +189,7 @@ type Run struct {
 	ID          int64  `json:"id"`
 	Faculty     string `json:"faculty"`
 	Group       string `json:"group"`
+	Label       string `json:"label,omitempty"`
 	StartedAt   string `json:"started_at"`
 	FinishedAt  string `json:"finished_at,omitempty"`
 	Status      string `json:"status"`

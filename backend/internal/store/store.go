@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -572,6 +573,110 @@ func (s *Store) Stats(from, to, today, faculty, group string) (model.Stats, erro
 		st.DBSizeBytes = fi.Size()
 	}
 	return st, err
+}
+
+// CalendarDay — агрегат дня для календарной сетки: счётчик + первые пары.
+type CalendarDay struct {
+	Date  string        `json:"date"`
+	Total int           `json:"total"`
+	Items []model.Event `json:"items"`
+}
+
+// Calendar возвращает по дням диапазона счётчик и sample первых пар
+// (window function), чтобы сетка месяца не тянула весь архив.
+func (s *Store) Calendar(f Filter, sample int) ([]CalendarDay, int, error) {
+	where, args := f.where()
+	var total int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM events WHERE "+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	days := map[string]*CalendarDay{}
+	order := []string{}
+	rows, err := s.db.Query("SELECT date, COUNT(*) FROM events WHERE "+where+" GROUP BY date ORDER BY date", args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	for rows.Next() {
+		var d CalendarDay
+		if err := rows.Scan(&d.Date, &d.Total); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		days[d.Date] = &d
+		order = append(order, d.Date)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if sample <= 0 {
+		sample = 4
+	}
+	colsCal := strings.ReplaceAll(cols, "COALESCE(removed_at,'')", "COALESCE(removed_at,'') AS removed_at")
+	q := fmt.Sprintf(`SELECT %s FROM (
+		SELECT %s, ROW_NUMBER() OVER (PARTITION BY date ORDER BY start_time, id) AS rn
+		FROM events WHERE %s) WHERE rn <= ? ORDER BY date, start_time, id`, cols, colsCal, where)
+	rows, err = s.db.Query(q, append(args, sample)...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		e, err := scanEvent(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		if d, ok := days[e.Date]; ok {
+			d.Items = append(d.Items, e)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	out := make([]CalendarDay, 0, len(order))
+	for _, date := range order {
+		out = append(out, *days[date])
+	}
+	return out, total, nil
+}
+
+// GroupLabels — человеческие номера групп: кэш каталога + подписки.
+func (s *Store) GroupLabels() map[string]string {
+	out := map[string]string{}
+	rows, err := s.db.Query(`SELECT key, value FROM kv WHERE key LIKE 'catalog:%' AND key != 'catalog:faculties'`)
+	if err == nil {
+		for rows.Next() {
+			var key, raw string
+			if rows.Scan(&key, &raw) != nil {
+				continue
+			}
+			faculty := strings.TrimPrefix(key, "catalog:")
+			var c struct {
+				Groups []struct {
+					Value int    `json:"value"`
+					Label string `json:"label"`
+				} `json:"groups"`
+			}
+			if json.Unmarshal([]byte(raw), &c) != nil {
+				continue
+			}
+			for _, g := range c.Groups {
+				out[faculty+"|"+strconv.Itoa(g.Value)] = g.Label
+			}
+		}
+		rows.Close()
+	}
+	rows, err = s.db.Query(`SELECT faculty, group_id, label FROM subscriptions WHERE label != ''`)
+	if err == nil {
+		for rows.Next() {
+			var f, g, l string
+			if rows.Scan(&f, &g, &l) == nil {
+				out[f+"|"+g] = l
+			}
+		}
+		rows.Close()
+	}
+	return out
 }
 
 func (s *Store) Prune(days int) (int64, error) {

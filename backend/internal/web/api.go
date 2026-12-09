@@ -27,6 +27,10 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	runs, _ := s.st.Runs(5)
+	labels := s.st.GroupLabels()
+	for i := range runs {
+		runs[i].Label = labels[runs[i].Faculty+"|"+runs[i].Group]
+	}
 	subs, _ := s.st.Subscriptions()
 	ms, _ := s.svc.MirrorState()
 	writeJSON(w, 200, map[string]any{
@@ -93,6 +97,13 @@ func parseFilter(r *http.Request) store.Filter {
 	}
 }
 
+func (s *Server) enrichLabels(items []model.Event) {
+	labels := s.st.GroupLabels()
+	for i := range items {
+		items[i].Label = labels[items[i].Faculty+"|"+items[i].Group]
+	}
+}
+
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	f := parseFilter(r)
 	items, total, err := s.st.Events(f)
@@ -100,7 +111,22 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
+	s.enrichLabels(items)
 	writeJSON(w, 200, map[string]any{"items": items, "total": total, "limit": f.Limit, "offset": f.Offset})
+}
+
+// GET /api/calendar — агрегаты по дням для календарной сетки
+func (s *Server) calendar(w http.ResponseWriter, r *http.Request) {
+	f := parseFilter(r)
+	days, total, err := s.st.Calendar(f, 4)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	for i := range days {
+		s.enrichLabels(days[i].Items)
+	}
+	writeJSON(w, 200, map[string]any{"days": days, "total": total})
 }
 
 func (s *Server) runs(w http.ResponseWriter, r *http.Request) {
@@ -109,6 +135,10 @@ func (s *Server) runs(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
+	}
+	labels := s.st.GroupLabels()
+	for i := range runs {
+		runs[i].Label = labels[runs[i].Faculty+"|"+runs[i].Group]
 	}
 	writeJSON(w, 200, runs)
 }
@@ -120,18 +150,23 @@ func (s *Server) exportCSV(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="rsreu-archive.csv"`)
 	w.Write([]byte{0xEF, 0xBB, 0xBF}) // BOM для Excel
 	cw := csv.NewWriter(w)
-	cw.Write([]string{"Дата", "Начало", "Конец", "Тип", "Предмет", "Подгруппа", "Преподаватель", "Аудитория", "Актуально", "Удалено"})
+	cw.Write([]string{"Дата", "Начало", "Конец", "Тип", "Предмет", "Подгруппа", "Преподаватель", "Аудитория", "Группа", "Актуально", "Удалено"})
 	for {
 		items, _, err := s.st.Events(f)
 		if err != nil || len(items) == 0 {
 			break
 		}
+		s.enrichLabels(items)
 		for _, e := range items {
 			active := "да"
 			if !e.Active {
 				active = "нет"
 			}
-			cw.Write([]string{e.Date, e.Start, e.End, e.Kind, e.Subject, e.Subgroup, e.Teacher, e.Room, active, e.RemovedAt})
+			group := e.Label + " (id: " + e.Group + ")"
+			if e.Label == "" {
+				group = "(id: " + e.Group + ")"
+			}
+			cw.Write([]string{e.Date, e.Start, e.End, e.Kind, e.Subject, e.Subgroup, e.Teacher, e.Room, group, active, e.RemovedAt})
 		}
 		cw.Flush()
 		if len(items) < f.Limit {

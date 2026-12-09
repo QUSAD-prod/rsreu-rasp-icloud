@@ -114,6 +114,44 @@ func TestEnsureSubscriptionIdempotent(t *testing.T) {
 	}
 }
 
+func TestCalendarAggregates(t *testing.T) {
+	st := openTest(t)
+	lessons := []model.Lesson{
+		lesson("2026-12-07", "08:10", "Матан", 0),
+		lesson("2026-12-07", "09:55", "Физика", 0),
+		lesson("2026-12-07", "11:40", "Химия", 0),
+		lesson("2026-12-07", "13:35", "Биология", 0),
+		lesson("2026-12-07", "15:20", "История", 0),
+		lesson("2026-12-08", "08:10", "Матан", 0),
+	}
+	if _, _, _, err := st.ReplaceWeek(lessons, "4", "882", "2026-12-07", "2026-12-13"); err != nil {
+		t.Fatal(err)
+	}
+	days, total, err := st.Calendar(Filter{From: "2026-12-01", To: "2026-12-31"}, 4)
+	if err != nil || total != 6 {
+		t.Fatalf("total=%d err=%v", total, err)
+	}
+	if len(days) != 2 {
+		t.Fatalf("дней %d, хочу 2", len(days))
+	}
+	if days[0].Date != "2026-12-07" || days[0].Total != 5 || len(days[0].Items) != 4 {
+		t.Fatalf("агрегат дня: %+v", days[0])
+	}
+	if days[0].Items[0].Subject != "Матан" {
+		t.Fatalf("sample не по времени: %+v", days[0].Items[0])
+	}
+}
+
+func TestGroupLabels(t *testing.T) {
+	st := openTest(t)
+	st.EnsureSubscription("4", "882", "447", "tok")
+	st.KVSet("catalog:4", `{"groups":[{"value":883,"label":"448"}]}`)
+	labels := st.GroupLabels()
+	if labels["4|882"] != "447" || labels["4|883"] != "448" {
+		t.Fatalf("labels: %v", labels)
+	}
+}
+
 func TestMigrateOldSchemaBackfill(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "schedule.db")

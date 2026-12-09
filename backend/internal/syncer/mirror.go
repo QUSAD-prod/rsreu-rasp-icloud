@@ -132,7 +132,7 @@ func (s *Service) MirrorPass(trigger string, faculties []string) {
 			case <-time.After(5 * time.Second):
 			}
 		}
-		st.Current = g.label + " (id " + g.id + ")"
+		st.Current = g.label + " (id: " + g.id + ")"
 		s.saveMirror(st)
 		a, u, d, wok, wfail, ok := s.mirrorGroup(ctx, client, g.faculty, g.id, delay)
 		s.running.Store(false)
