@@ -21,9 +21,6 @@ services:
       APP_BASE_PATH: "${APP_BASE_PATH:-/}"
       PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://localhost:8090}"
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}"
-      FEED_TOKEN: "${FEED_TOKEN:-}"
-      FACULTY: "${FACULTY:-4}"
-      GROUP: "${GROUP:-882}"
       SOURCE_URL: "${SOURCE_URL:-https://rasp.rsreu.ru/schedule-frame/group}"
       RUN_ON_START: "${RUN_ON_START:-true}"
 

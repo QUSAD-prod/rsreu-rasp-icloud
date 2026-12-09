@@ -4,19 +4,24 @@ import { Badge, Button, Card, Empty, Icon, Title } from '../components/ui'
 
 export default function Subscriptions() {
   const [subs, setSubs] = useState([])
-  const [cfg, setCfg] = useState(null)
 
   const load = useCallback(async () => {
-    try {
-      const [list, settings] = await Promise.all([api('/api/subscriptions'), api('/api/settings')])
-      setSubs(list); setCfg(settings)
-    } catch (e) { toast(e.message, 'bad') }
+    try { setSubs(await api('/api/subscriptions')) } catch (e) { toast(e.message, 'bad') }
   }, [])
   useEffect(() => { load() }, [load])
 
   const copy = async (text) => {
     try { await navigator.clipboard.writeText(text); toast('Ссылка скопирована') }
     catch { toast('Не удалось скопировать', 'bad') }
+  }
+
+  const rotate = async (sub) => {
+    if (!confirm(`Старая ссылка группы ${sub.label || sub.group} перестанет работать. Продолжить?`)) return
+    try {
+      await api(`/api/subscriptions/${sub.id}/token`, { method: 'POST', body: {} })
+      toast('Токен обновлён — студентам нужна новая ссылка', 'warn')
+      load()
+    } catch (e) { toast(e.message, 'bad') }
   }
 
   const remove = async (sub) => {
@@ -27,8 +32,6 @@ export default function Subscriptions() {
       load()
     } catch (e) { toast(e.message, 'bad') }
   }
-
-  const isDefault = (sub) => cfg && sub.faculty === cfg.faculty && sub.group === cfg.group
 
   return (
     <Card>
@@ -44,7 +47,6 @@ export default function Subscriptions() {
                 <div className="text-sm font-semibold text-white">{sub.label || `id ${sub.group}`}</div>
                 <div className="text-xs text-slate-500">факультет {sub.faculty} · id {sub.group}</div>
               </div>
-              {isDefault(sub) && <Badge tone="info">админ-панель</Badge>}
               <Badge tone="slate">{sub.events} событий</Badge>
               <div className="text-xs text-slate-400">
                 создана {fmtDT(sub.created_at)}
@@ -53,9 +55,8 @@ export default function Subscriptions() {
               <div className="ml-auto flex gap-2">
                 <Button className="!px-3" onClick={() => copy(sub.url)}><Icon name="copy" /> Ссылка</Button>
                 <a className="btn-ghost !px-3" href={sub.url}><Icon name="download" /></a>
-                {!isDefault(sub) && (
-                  <Button variant="danger" className="!px-3" onClick={() => remove(sub)}><Icon name="x" /></Button>
-                )}
+                <Button className="!px-3" onClick={() => rotate(sub)} title="Новый токен ссылки"><Icon name="refresh" /></Button>
+                <Button variant="danger" className="!px-3" onClick={() => remove(sub)}><Icon name="x" /></Button>
               </div>
             </div>
           ))}

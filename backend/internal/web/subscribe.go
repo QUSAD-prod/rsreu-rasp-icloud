@@ -25,61 +25,6 @@ func (s *Server) subFeedURL(sub model.Subscription) (string, string) {
 	return httpURL, "webcal://" + strings.TrimPrefix(strings.TrimPrefix(httpURL, "https://"), "http://")
 }
 
-// getCatalog: kv-кэш TTL 24ч, один поход за раз, при сбое — просроченный кэш.
-func (s *Server) getCatalog(faculty string) (rsreu.CatalogCache, bool, error) {
-	key := "catalog:" + faculty
-	fresh := func() (rsreu.CatalogCache, bool) {
-		if raw, ok := s.st.KVGet(key); ok {
-			var c rsreu.CatalogCache
-			if json.Unmarshal([]byte(raw), &c) == nil && len(c.Groups) > 0 && time.Since(c.FetchedAt) < 24*time.Hour {
-				return c, true
-			}
-		}
-		return rsreu.CatalogCache{}, false
-	}
-	if c, ok := fresh(); ok {
-		return c, false, nil
-	}
-	s.catMu.Lock()
-	defer s.catMu.Unlock()
-	if c, ok := fresh(); ok {
-		return c, false, nil
-	}
-	client := rsreu.New(s.env.SourceURL, s.env.UserAgent, 25*time.Second, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
-	defer cancel()
-	faculties, groups, err := client.FetchCatalog(ctx, faculty)
-	if err != nil {
-		if raw, ok := s.st.KVGet(key); ok {
-			var c rsreu.CatalogCache
-			if json.Unmarshal([]byte(raw), &c) == nil && len(c.Groups) > 0 {
-				return c, true, nil
-			}
-		}
-		return rsreu.CatalogCache{}, false, err
-	}
-	c := rsreu.CatalogCache{FetchedAt: time.Now(), Faculties: faculties, Groups: groups}
-	if b, err := json.Marshal(c); err == nil {
-		s.st.KVSet(key, string(b))
-	}
-	if len(faculties) > 0 {
-		if b, err := json.Marshal(faculties); err == nil {
-			s.st.KVSet("catalog:faculties", string(b))
-		}
-	}
-	return c, false, nil
-}
-
-func (s *Server) faculties() []rsreu.CatalogOption {
-	if raw, ok := s.st.KVGet("catalog:faculties"); ok {
-		var f []rsreu.CatalogOption
-		if json.Unmarshal([]byte(raw), &f) == nil && len(f) > 0 {
-			return f
-		}
-	}
-	return rsreu.DefaultFaculties
-}
-
 func isDigits(v string) bool {
 	if v == "" || len(v) > 6 {
 		return false
@@ -100,19 +45,21 @@ func (s *Server) catalog(w http.ResponseWriter, r *http.Request) {
 	}
 	faculty := r.URL.Query().Get("faculty")
 	if faculty == "" {
-		writeJSON(w, 200, map[string]any{"faculties": s.faculties(), "groups": []rsreu.CatalogOption{}})
+		writeJSON(w, 200, map[string]any{"faculties": s.cat.Faculties(), "groups": []rsreu.CatalogOption{}})
 		return
 	}
 	if !isDigits(faculty) {
 		writeJSON(w, 422, map[string]string{"error": "faculty должен быть числом"})
 		return
 	}
-	c, stale, err := s.getCatalog(faculty)
+	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
+	defer cancel()
+	c, stale, err := s.cat.Get(ctx, faculty)
 	if err != nil {
 		writeJSON(w, 502, map[string]string{"error": "каталог недоступен: " + err.Error()})
 		return
 	}
-	faculties := s.faculties()
+	faculties := s.cat.Faculties()
 	if len(c.Faculties) > 0 {
 		faculties = c.Faculties
 	}
@@ -142,7 +89,9 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 422, map[string]string{"error": "faculty и group — числа из каталога"})
 		return
 	}
-	c, _, err := s.getCatalog(body.Faculty)
+	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
+	defer cancel()
+	c, _, err := s.cat.Get(ctx, body.Faculty)
 	if err != nil {
 		writeJSON(w, 502, map[string]string{"error": "каталог недоступен, попробуйте позже"})
 		return
@@ -216,15 +165,43 @@ func (s *Server) deleteSubscription(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]string{"error": "подписка не найдена"})
 		return
 	}
-	cfg := s.st.Settings()
-	if target.Faculty == cfg.Faculty && target.Group == cfg.Group {
-		writeJSON(w, 422, map[string]string{"error": "это группа админ-панели — сначала смените её в настройках"})
-		return
-	}
 	if err := s.st.DeleteSubscription(id); err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
 	s.svc.RemoveFeed(target.Faculty, target.Group)
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// POST /api/subscriptions/{id}/token — ротация ссылки конкретной подписки
+func (s *Server) rotateSubToken(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": "bad id"})
+		return
+	}
+	subs, err := s.st.Subscriptions()
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	var target *model.Subscription
+	for i := range subs {
+		if subs[i].ID == id {
+			target = &subs[i]
+			break
+		}
+	}
+	if target == nil {
+		writeJSON(w, 404, map[string]string{"error": "подписка не найдена"})
+		return
+	}
+	tok := newToken()
+	if err := s.st.SetSubscriptionToken(id, tok); err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
+	target.Token = tok
+	url, webcal := s.subFeedURL(*target)
+	writeJSON(w, 200, map[string]any{"url": url, "webcal": webcal, "token": tok})
 }

@@ -7,8 +7,11 @@ func TestNormalizeDefaults(t *testing.T) {
 	if err := s.Normalize(); err != nil {
 		t.Fatal(err)
 	}
-	if s.BackupKeep != 7 || s.WindowBack != 30 || s.WindowForward != 30 {
+	if s.BackupKeep != 3 || s.WindowBack != 30 || s.WindowForward != 30 {
 		t.Fatalf("дефолты поехали: %+v", s)
+	}
+	if !s.MirrorEnabled || s.MirrorStart != "01:00" || s.MirrorDelayMS != 400 {
+		t.Fatalf("mirror-дефолты поехали: %+v", s)
 	}
 }
 
@@ -21,19 +24,24 @@ func TestNormalizeBackupKeepClamp(t *testing.T) {
 	}
 	s.BackupKeep = 0
 	s.Normalize()
-	if s.BackupKeep != 7 {
-		t.Fatalf("backup_keep=0 должен стать 7, got %d", s.BackupKeep)
+	if s.BackupKeep != 3 {
+		t.Fatalf("backup_keep=0 должен стать 3, got %d", s.BackupKeep)
+	}
+	s.MirrorDelayMS = 0
+	s.Normalize()
+	if s.MirrorDelayMS != 400 {
+		t.Fatalf("mirror_delay_ms=0 должен стать 400, got %d", s.MirrorDelayMS)
 	}
 }
 
 func TestNormalizeRejects(t *testing.T) {
 	for _, mut := range []func(*Settings){
-		func(s *Settings) { s.Group = "" },
 		func(s *Settings) { s.ScheduleMode = "hourly" },
 		func(s *Settings) { s.Times = []string{"25:00"} },
 		func(s *Settings) { s.Times = nil },
 		func(s *Settings) { s.FailurePolicy = "yolo" },
 		func(s *Settings) { s.ScheduleMode = "per_day"; s.ChecksPerDay = 25 },
+		func(s *Settings) { s.MirrorStart = "25:00" },
 	} {
 		s := DefaultSettings()
 		mut(&s)

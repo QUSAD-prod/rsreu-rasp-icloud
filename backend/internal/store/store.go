@@ -153,9 +153,13 @@ func (s *Store) migrate() error {
 		}
 		var raw string
 		if err := s.db.QueryRow(`SELECT value FROM kv WHERE key='settings'`).Scan(&raw); err == nil {
-			var cfg model.Settings
-			if json.Unmarshal([]byte(raw), &cfg) == nil && cfg.Group != "" {
-				if _, err := s.db.Exec(`UPDATE events SET faculty=?, group_id=? WHERE group_id=''`, cfg.Faculty, cfg.Group); err != nil {
+			// старые настройки содержали faculty/group админ-группы
+			var old struct {
+				Faculty string `json:"faculty"`
+				Group   string `json:"group"`
+			}
+			if json.Unmarshal([]byte(raw), &old) == nil && old.Group != "" {
+				if _, err := s.db.Exec(`UPDATE events SET faculty=?, group_id=? WHERE group_id=''`, old.Faculty, old.Group); err != nil {
 					return err
 				}
 			}
@@ -197,6 +201,16 @@ func (s *Store) InitSettings(def model.Settings) error {
 		if json.Unmarshal([]byte(raw), &cur) == nil {
 			if cur.BackupKeep == 0 {
 				cur.BackupKeep = def.BackupKeep
+			}
+			// старые БД без mirror-полей: зеркало включено по умолчанию
+			if !strings.Contains(raw, `"mirror_enabled"`) {
+				cur.MirrorEnabled = true
+			}
+			if cur.MirrorStart == "" {
+				cur.MirrorStart = def.MirrorStart
+			}
+			if cur.MirrorDelayMS == 0 {
+				cur.MirrorDelayMS = def.MirrorDelayMS
 			}
 			s.cfg = &cur
 			return nil
@@ -327,6 +341,11 @@ func (s *Store) TouchSubscription(id int64, ts string) {
 
 func (s *Store) SetSubscriptionToken(id int64, token string) error {
 	_, err := s.db.Exec(`UPDATE subscriptions SET token=? WHERE id=?`, token, id)
+	return err
+}
+
+func (s *Store) SetSubscriptionLabel(id int64, label string) error {
+	_, err := s.db.Exec(`UPDATE subscriptions SET label=? WHERE id=?`, label, id)
 	return err
 }
 

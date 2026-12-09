@@ -17,9 +17,6 @@ type Env struct {
 	TZName        string
 	Loc           *time.Location
 	AdminPassword string
-	FeedToken     string
-	Faculty       string
-	Group         string
 	SourceURL     string
 	RunOnStart    bool
 	UserAgent     string
@@ -50,9 +47,6 @@ func Load() Env {
 		StaticDir:     get("STATIC_DIR", "./static"),
 		TZName:        get("TZ", "Europe/Moscow"),
 		AdminPassword: os.Getenv("ADMIN_PASSWORD"),
-		FeedToken:     os.Getenv("FEED_TOKEN"),
-		Faculty:       get("FACULTY", "4"),
-		Group:         get("GROUP", "882"),
 		SourceURL:     get("SOURCE_URL", "https://rasp.rsreu.ru/schedule-frame/group"),
 		RunOnStart:    get("RUN_ON_START", "true") == "true",
 		UserAgent:     get("USER_AGENT", "Mozilla/5.0 (compatible; rsreu-schedule/1.0)"),

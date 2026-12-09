@@ -24,12 +24,6 @@ export default function Settings() {
     } catch (e) { toast(e.message, 'bad') } finally { setBusy(false) }
   }
 
-  const rotate = async () => {
-    if (!confirm('Старая ссылка подписки перестанет работать. Продолжить?')) return
-    const r = await api('/api/feed/token', { method: 'POST', body: {} })
-    set('feed_token', r.token); toast('Токен обновлён — переподпишитесь в Apple Calendar', 'warn')
-  }
-
   if (!s) return <Card><Empty>Загрузка…</Empty></Card>
 
   return (
@@ -44,19 +38,8 @@ export default function Settings() {
 
       <div className="grid gap-5 xl:grid-cols-2">
         <Card delay={.04}>
-          <Title sub="Что парсим на rasp.rsreu.ru">Источник</Title>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="Факультет"><Input value={s.faculty} onChange={(e) => set('faculty', e.target.value)} /></Field>
-            <Field label="Группа"><Input value={s.group} onChange={(e) => set('group', e.target.value)} /></Field>
-          </div>
-          <div className="mt-4">
-            <Field label="Название календаря"><Input value={s.calendar_name} onChange={(e) => set('calendar_name', e.target.value)} /></Field>
-          </div>
-          <div className="mt-4"><Toggle checked={s.enabled} onChange={(v) => set('enabled', v)} label="автоматические проверки включены" /></div>
-        </Card>
-
-        <Card delay={.07}>
-          <Title sub="Когда ходить на сайт">Расписание проверок</Title>
+          <Title sub="Когда ходить на сайт за расписанием подписок">Расписание проверок</Title>
+          <div className="mb-4"><Toggle checked={s.enabled} onChange={(v) => set('enabled', v)} label="автоматические проверки включены" /></div>
           <Field label="Режим">
             <Select value={s.schedule_mode} onChange={(e) => set('schedule_mode', e.target.value)}>
               <option value="times">Точные времена</option>
@@ -95,6 +78,23 @@ export default function Settings() {
           )}
         </Card>
 
+        <Card delay={.07}>
+          <Title sub="Полное зеркало источника: все факультеты, группы и доступные даты — в архив панели">Зеркало</Title>
+          <div className="mb-4"><Toggle checked={s.mirror_enabled} onChange={(v) => set('mirror_enabled', v)} label="ночной полный проход включён" /></div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <Field label="Старт прохода" hint="полный проход занимает часы">
+              <Input type="time" value={s.mirror_start} onChange={(e) => set('mirror_start', e.target.value)} />
+            </Field>
+            <Field label="Пауза между запросами, мс" hint="вежливость к серверу вуза, 100–10000">
+              <Input type="number" min="100" max="10000" value={s.mirror_delay_ms} onChange={(e) => set('mirror_delay_ms', +e.target.value)} />
+            </Field>
+          </div>
+          <p className="mt-3 text-xs text-slate-500">
+            Недели не фиксированы: для каждой группы сервер сам обнаруживает доступные даты на сайте.
+            Прогресс и история проходов — на «Обзоре».
+          </p>
+        </Card>
+
         <Card delay={.1}>
           <Title sub="Что делать, если сайт не ответил">Поведение при сбое</Title>
           <div className="space-y-2">
@@ -112,7 +112,7 @@ export default function Settings() {
         </Card>
 
         <Card delay={.13}>
-          <Title sub="Окно календаря, сеть, архив">Тонкая настройка</Title>
+          <Title sub="Окно календарей подписок, сеть, архив, бэкапы">Тонкая настройка</Title>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Дней назад в календаре"><Input type="number" min="0" max="365" value={s.window_back} onChange={(e) => set('window_back', +e.target.value)} /></Field>
             <Field label="Дней вперёд в календаре"><Input type="number" min="1" max="365" value={s.window_forward} onChange={(e) => set('window_forward', +e.target.value)} /></Field>
@@ -120,19 +120,11 @@ export default function Settings() {
             <Field label="Ретраев на неделю"><Input type="number" min="0" max="6" value={s.retries} onChange={(e) => set('retries', +e.target.value)} /></Field>
             <Field label="Пауза между неделями, мс" hint="вежливость к серверу вуза"><Input type="number" min="0" max="10000" value={s.week_delay_ms} onChange={(e) => set('week_delay_ms', +e.target.value)} /></Field>
             <Field label="Напоминание, мин" hint="0 = без VALARM"><Input type="number" min="0" max="240" value={s.alarm_minutes} onChange={(e) => set('alarm_minutes', +e.target.value)} /></Field>
-            <Field label="Хранить архив, дней" hint="0 = навсегда"><Input type="number" min="0" value={s.archive_retention_days} onChange={(e) => set('archive_retention_days', +e.target.value)} /></Field>
+            <Field label="Хранить архив, дней" hint="0 = навсегда (включая зеркало)"><Input type="number" min="0" value={s.archive_retention_days} onChange={(e) => set('archive_retention_days', +e.target.value)} /></Field>
             <Field label="Бэкапов хранить" hint="ежедневный бэкап БД в 03:30, 1–90"><Input type="number" min="1" max="90" value={s.backup_keep} onChange={(e) => set('backup_keep', +e.target.value)} /></Field>
           </div>
         </Card>
       </div>
-
-      <Card delay={.16}>
-        <Title sub="Ссылка знаешь только ты — по ней календарь читается без пароля">Токен подписки</Title>
-        <div className="glass-soft flex flex-wrap items-center gap-3 p-3">
-          <code className="min-w-0 flex-1 truncate text-xs text-slate-300">{s.feed_token}</code>
-          <Button variant="danger" onClick={rotate}>Сгенерировать новый</Button>
-        </div>
-      </Card>
     </div>
   )
 }

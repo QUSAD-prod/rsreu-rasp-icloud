@@ -13,10 +13,7 @@ import (
 const DateFormat = "2006-01-02"
 
 type Settings struct {
-	Faculty      string `json:"faculty"`
-	Group        string `json:"group"`
-	CalendarName string `json:"calendar_name"`
-	Enabled      bool   `json:"enabled"`
+	Enabled bool `json:"enabled"`
 
 	// times  = точные времена ("06:00","18:00")
 	// per_day = N равномерных проверок в день, старт с StartTime
@@ -38,7 +35,10 @@ type Settings struct {
 	ArchiveRetentionDays int `json:"archive_retention_days"`
 	BackupKeep           int `json:"backup_keep"`
 
-	FeedToken string `json:"feed_token"`
+	// зеркало источника: все факультеты/группы/доступные даты, nightly
+	MirrorEnabled bool   `json:"mirror_enabled"`
+	MirrorStart   string `json:"mirror_start"`
+	MirrorDelayMS int    `json:"mirror_delay_ms"`
 }
 
 type Subscription struct {
@@ -53,8 +53,6 @@ type Subscription struct {
 
 func DefaultSettings() Settings {
 	return Settings{
-		Faculty: "4", Group: "882",
-		CalendarName: "Расписание РГРТУ",
 		Enabled:      true,
 		ScheduleMode: "times",
 		Times:        []string{"06:00"},
@@ -66,21 +64,16 @@ func DefaultSettings() Settings {
 		WeekDelayMS:          900,
 		AlarmMinutes:         0,
 		ArchiveRetentionDays: 0,
-		BackupKeep:           7,
+		BackupKeep:           3,
+		MirrorEnabled:        true,
+		MirrorStart:          "01:00",
+		MirrorDelayMS:        400,
 	}
 }
 
 var hhmm = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$`)
 
 func (s *Settings) Normalize() error {
-	s.Faculty = strings.TrimSpace(s.Faculty)
-	s.Group = strings.TrimSpace(s.Group)
-	if s.Faculty == "" || s.Group == "" {
-		return fmt.Errorf("факультет и группа обязательны")
-	}
-	if strings.TrimSpace(s.CalendarName) == "" {
-		s.CalendarName = "Расписание РГРТУ " + s.Group
-	}
 	if s.ScheduleMode != "times" && s.ScheduleMode != "per_day" {
 		return fmt.Errorf("schedule_mode: times | per_day")
 	}
@@ -133,11 +126,14 @@ func (s *Settings) Normalize() error {
 	s.Retries = clamp(s.Retries, 0, 6, 3)
 	s.WeekDelayMS = clamp(s.WeekDelayMS, 0, 10000, 900)
 	s.AlarmMinutes = clamp(s.AlarmMinutes, 0, 240, 0)
-	s.BackupKeep = clamp(s.BackupKeep, 1, 90, 7)
+	s.BackupKeep = clamp(s.BackupKeep, 1, 90, 3)
 	if s.ArchiveRetentionDays < 0 {
 		s.ArchiveRetentionDays = 0
 	}
-	s.FeedToken = strings.TrimSpace(s.FeedToken)
+	if !hhmm.MatchString(s.MirrorStart) {
+		return fmt.Errorf("mirror_start должен быть HH:MM")
+	}
+	s.MirrorDelayMS = clamp(s.MirrorDelayMS, 100, 10000, 400)
 	return nil
 }
 

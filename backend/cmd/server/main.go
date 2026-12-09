@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"log"
 	"net/http"
@@ -13,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/local/rsreu-schedule/internal/catalog"
 	"github.com/local/rsreu-schedule/internal/config"
 	"github.com/local/rsreu-schedule/internal/model"
 	"github.com/local/rsreu-schedule/internal/store"
@@ -35,6 +34,9 @@ func main() {
 		case "sync":
 			runOnce()
 			return
+		case "mirror":
+			mirrorCLI()
+			return
 		case "version":
 			fmt.Println("rsreu-schedule 1.0.0")
 			return
@@ -46,27 +48,16 @@ func main() {
 	must(err)
 	defer st.Close()
 
-	def := model.DefaultSettings()
-	def.Faculty, def.Group = env.Faculty, env.Group
-	def.CalendarName = "Расписание РГРТУ " + env.Group
-	def.FeedToken = env.FeedToken
-	if def.FeedToken == "" {
-		b := make([]byte, 20)
-		rand.Read(b)
-		def.FeedToken = hex.EncodeToString(b)
-	}
-	must(st.InitSettings(def))
-	cfg := st.Settings()
-	_, _, err = st.EnsureSubscription(cfg.Faculty, cfg.Group, "", cfg.FeedToken)
-	must(err)
+	must(st.InitSettings(model.DefaultSettings()))
+	cat := catalog.New(st, env.SourceURL, env.UserAgent)
 
-	svc := syncer.New(env, st)
+	svc := syncer.New(env, st, cat)
 	svc.Start()
 	defer svc.Stop()
 
 	srv := &http.Server{
 		Addr:              env.Listen,
-		Handler:           web.New(env, st, svc).Handler(),
+		Handler:           web.New(env, st, svc, cat).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		WriteTimeout:      120 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -125,19 +116,23 @@ func runOnce() {
 	st, err := store.Open(env.DataDir)
 	must(err)
 	defer st.Close()
-	def := model.DefaultSettings()
-	def.Faculty, def.Group = env.Faculty, env.Group
-	must(st.InitSettings(def))
-	cfg := st.Settings()
-	if cfg.FeedToken == "" {
-		b := make([]byte, 20)
-		rand.Read(b)
-		cfg.FeedToken = hex.EncodeToString(b)
-		must(st.SaveSettings(cfg))
-	}
-	_, _, err = st.EnsureSubscription(cfg.Faculty, cfg.Group, "", cfg.FeedToken)
+	must(st.InitSettings(model.DefaultSettings()))
+	cat := catalog.New(st, env.SourceURL, env.UserAgent)
+	syncer.New(env, st, cat).Run("cli")
+}
+
+func mirrorCLI() {
+	env := config.Load()
+	st, err := store.Open(env.DataDir)
 	must(err)
-	syncer.New(env, st).Run("cli")
+	defer st.Close()
+	must(st.InitSettings(model.DefaultSettings()))
+	cat := catalog.New(st, env.SourceURL, env.UserAgent)
+	var faculties []string
+	if len(os.Args) > 2 {
+		faculties = os.Args[2:]
+	}
+	syncer.New(env, st, cat).MirrorPass("cli", faculties)
 }
 
 func must(err error) {

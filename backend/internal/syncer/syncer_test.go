@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/local/rsreu-schedule/internal/catalog"
 	"github.com/local/rsreu-schedule/internal/config"
 	"github.com/local/rsreu-schedule/internal/model"
 	"github.com/local/rsreu-schedule/internal/store"
@@ -24,7 +25,7 @@ func TestBackupRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := config.Env{DataDir: dir, Loc: time.UTC}
-	s := New(env, st)
+	s := New(env, st, catalog.New(st, "", ""))
 
 	bdir := filepath.Join(dir, "backups")
 	os.MkdirAll(bdir, 0o755)

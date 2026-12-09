@@ -18,6 +18,7 @@ import (
 
 	"github.com/robfig/cron/v3"
 
+	"github.com/local/rsreu-schedule/internal/catalog"
 	"github.com/local/rsreu-schedule/internal/config"
 	"github.com/local/rsreu-schedule/internal/ical"
 	"github.com/local/rsreu-schedule/internal/model"
@@ -47,31 +48,39 @@ type feedInfo struct {
 type Service struct {
 	env config.Env
 	st  *store.Store
+	cat *catalog.Cache
 	cr  *cron.Cron
 
-	running atomic.Bool
-	mu      sync.RWMutex
-	state   State
-	feeds   map[string]*feedInfo // ключ: faculty|group
+	running       atomic.Bool
+	mirrorRunning atomic.Bool
+	mu            sync.RWMutex
+	state         State
+	feeds         map[string]*feedInfo // ключ: faculty|group
 
 	gmu     sync.Mutex
 	groupMu map[string]*sync.Mutex
 
 	pruneID  cron.EntryID
 	backupID cron.EntryID
+	mirrorID cron.EntryID
 }
 
 func feedKey(faculty, group string) string { return faculty + "|" + group }
 
-func New(env config.Env, st *store.Store) *Service {
+func New(env config.Env, st *store.Store, cat *catalog.Cache) *Service {
 	s := &Service{
-		env: env, st: st,
+		env: env, st: st, cat: cat,
 		cr:      cron.New(cron.WithLocation(env.Loc)),
 		feeds:   map[string]*feedInfo{},
 		groupMu: map[string]*sync.Mutex{},
 	}
 	s.state.SourceState = "unknown"
 	s.state.LastSuccess = st.LastSuccess()
+	if ms, _ := s.MirrorState(); ms.Running {
+		ms.Running = false
+		ms.Interrupted = true
+		s.saveMirror(ms)
+	}
 	if subs, err := st.Subscriptions(); err == nil {
 		s.state.Groups = len(subs)
 		for _, sub := range subs {
@@ -130,7 +139,7 @@ func (s *Service) State() State {
 	st.Running = s.running.Load()
 	st.NextRuns = nil
 	for _, e := range s.cr.Entries() {
-		if e.ID == s.pruneID || e.ID == s.backupID {
+		if e.ID == s.pruneID || e.ID == s.backupID || e.ID == s.mirrorID {
 			continue
 		}
 		st.NextRuns = append(st.NextRuns, e.Next.In(s.env.Loc).Format(time.RFC3339))
@@ -149,6 +158,12 @@ func (s *Service) Reschedule() error {
 		}
 	})
 	s.backupID, _ = s.cr.AddFunc("30 3 * * *", s.backup)
+	if cfg.MirrorEnabled {
+		p := strings.Split(cfg.MirrorStart, ":")
+		h, _ := strconv.Atoi(p[0])
+		m, _ := strconv.Atoi(p[1])
+		s.mirrorID, _ = s.cr.AddFunc(fmt.Sprintf("%d %d * * *", m, h), func() { go s.MirrorPass("cron", nil) })
+	}
 
 	if cfg.Enabled {
 		for _, spec := range specs(cfg) {
@@ -215,11 +230,16 @@ func (s *Service) RemoveFeed(faculty, group string) {
 	}
 }
 
-// Run — полный прогон по всем подпискам. Single-flight.
+// Run — полный прогон по всем подпискам. Single-flight; зеркало держит гейт
+// только на время одной группы, поэтому ждём освобождения до 90 секунд.
 func (s *Service) Run(trigger string) {
-	if !s.running.CompareAndSwap(false, true) {
-		log.Println("прогон уже идёт, пропускаю")
-		return
+	deadline := time.Now().Add(90 * time.Second)
+	for !s.running.CompareAndSwap(false, true) {
+		if time.Now().After(deadline) {
+			log.Println("прогон уже идёт, пропускаю")
+			return
+		}
+		time.Sleep(2 * time.Second)
 	}
 	defer s.running.Store(false)
 
@@ -459,9 +479,17 @@ func (s *Service) rebuildICS(cfg model.Settings, sub model.Subscription, withWar
 		})
 	}
 
-	calName := cfg.CalendarName
-	if sub.Label != "" {
-		calName = "Расписание " + sub.Label
+	// имя календаря — номер группы, на которую оформлена подписка
+	label := sub.Label
+	if label == "" {
+		label = s.cat.Label(sub.Faculty, sub.Group)
+		if label != "" {
+			s.st.SetSubscriptionLabel(sub.ID, label)
+		}
+	}
+	calName := "Расписание группы " + sub.Group
+	if label != "" {
+		calName = "Расписание " + label
 	}
 	data := ical.Build(calName, s.env.TZName, events, time.Hour, now)
 	path := s.feedPath(sub.Faculty, sub.Group)

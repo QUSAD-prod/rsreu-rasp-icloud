@@ -3,20 +3,29 @@ import { api, exportUrl, fmtDate, toast } from '../lib/api'
 import { Badge, Button, Card, Empty, Field, Icon, Input, Select, Toggle } from '../components/ui'
 
 const PAGE = 50
-const iso = (d) => d.toISOString().slice(0, 10)
 
 export default function Archive() {
-  const [f, setF] = useState({
-    from: iso(new Date(Date.now() - 30 * 864e5)),
-    to: iso(new Date(Date.now() + 30 * 864e5)),
-    q: '', kind: '', removed: false, faculty: '', group: '',
-  })
+  const [f, setF] = useState({ from: '', to: '', q: '', kind: '', removed: false, faculty: '', group: '' })
   const [page, setPage] = useState(0)
   const [data, setData] = useState({ items: [], total: 0 })
   const [busy, setBusy] = useState(false)
-  const [subs, setSubs] = useState([])
+  const [faculties, setFaculties] = useState([])
+  const [groups, setGroups] = useState([])
 
-  useEffect(() => { api('/api/subscriptions').then(setSubs).catch(() => {}) }, [])
+  useEffect(() => {
+    api('/api/catalog').then((d) => setFaculties(d.faculties || [])).catch(() => {})
+  }, [])
+
+  const pickFaculty = async (fac) => {
+    setPage(0)
+    setF((p) => ({ ...p, faculty: fac, group: '' }))
+    setGroups([])
+    if (!fac) return
+    try {
+      const d = await api('/api/catalog?faculty=' + fac)
+      setGroups(d.groups || [])
+    } catch (e) { toast(e.message, 'bad') }
+  }
 
   const params = useCallback(() => ({
     from: f.from, to: f.to, q: f.q, kind: f.kind, faculty: f.faculty, group: f.group,
@@ -39,13 +48,26 @@ export default function Archive() {
           <div>
             <h1 className="text-2xl font-semibold tracking-tight text-white">Архив расписания</h1>
             <p className="mt-1 text-sm text-slate-400">
-              Найдено {data.total} записей — хранятся навсегда, включая снятые пары
+              Найдено {data.total} записей — зеркало всех факультетов и групп, хранится навсегда, включая снятые пары
             </p>
           </div>
           <a className="btn-ghost" href={exportUrl(params())}><Icon name="download" /> CSV по фильтру</a>
         </div>
 
-        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
+          <Field label="Факультет">
+            <Select value={f.faculty} onChange={(e) => pickFaculty(e.target.value)}>
+              <option value="">все</option>
+              {faculties.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
+            </Select>
+          </Field>
+          <Field label="Группа">
+            <Select value={f.group} disabled={!f.faculty}
+              onChange={(e) => { setPage(0); setF((p) => ({ ...p, group: e.target.value })) }}>
+              <option value="">{f.faculty ? 'все' : '—'}</option>
+              {groups.map((g) => <option key={g.value} value={g.value}>{g.label}</option>)}
+            </Select>
+          </Field>
           <Field label="С даты"><Input type="date" className="input" value={f.from} onChange={(e) => set('from')(e.target.value)} /></Field>
           <Field label="По дату"><Input type="date" className="input" value={f.to} onChange={(e) => set('to')(e.target.value)} /></Field>
           <Field label="Поиск">
@@ -57,23 +79,10 @@ export default function Archive() {
               {['Лек', 'Лаб', 'Упр', 'Конс', 'Экз', 'Зач'].map((k) => <option key={k}>{k}</option>)}
             </Select>
           </Field>
-          <Field label="Группа">
-            <Select value={f.faculty && f.group ? f.faculty + '|' + f.group : ''}
-              onChange={(e) => {
-                const [fac, gr] = e.target.value.split('|')
-                setPage(0)
-                setF((p) => ({ ...p, faculty: fac || '', group: gr || '' }))
-              }}>
-              <option value="">все группы</option>
-              {subs.map((s) => (
-                <option key={s.id} value={s.faculty + '|' + s.group}>{s.label || s.group} (фак. {s.faculty})</option>
-              ))}
-            </Select>
-          </Field>
         </div>
         <div className="mt-4 flex flex-wrap items-center gap-4">
           <Toggle checked={f.removed} onChange={set('removed')} label="показывать снятые/перенесённые" />
-          <Button onClick={() => { setF({ from: '', to: '', q: '', kind: '', removed: true, faculty: '', group: '' }); setPage(0) }}>
+          <Button onClick={() => { setF({ from: '', to: '', q: '', kind: '', removed: true, faculty: '', group: '' }); setGroups([]); setPage(0) }}>
             Весь архив
           </Button>
         </div>
@@ -84,7 +93,7 @@ export default function Archive() {
           <table className="w-full border-collapse">
             <thead>
               <tr>
-                {['Дата', 'Время', 'Тип', 'Предмет', 'Преподаватель', 'Место', 'Статус'].map((h) => (
+                {['Дата', 'Время', 'Тип', 'Предмет', 'Преподаватель', 'Место', 'Группа', 'Статус'].map((h) => (
                   <th key={h} className="th">{h}</th>
                 ))}
               </tr>
@@ -104,6 +113,7 @@ export default function Archive() {
                   </td>
                   <td className="td">{e.teacher || '—'}</td>
                   <td className="td whitespace-nowrap">{e.room || '—'}</td>
+                  <td className="td whitespace-nowrap text-xs text-slate-400">фак. {e.faculty}<br />id {e.group}</td>
                   <td className="td">
                     {e.active ? <Badge tone="ok">актуально</Badge>
                       : <Badge tone="bad">снято {e.removed_at?.slice(0, 10)}</Badge>}

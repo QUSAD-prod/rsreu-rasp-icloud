@@ -70,8 +70,7 @@ func (c *Client) FetchCatalog(ctx context.Context, faculty string) (faculties, g
 	}
 	req.Header.Set("User-Agent", c.UA)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml")
-	httpc := &http.Client{Timeout: c.Timeout}
-	resp, err := httpc.Do(req)
+	resp, err := c.httpc.Do(req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}

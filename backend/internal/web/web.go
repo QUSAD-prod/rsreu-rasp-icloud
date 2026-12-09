@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/local/rsreu-schedule/internal/catalog"
 	"github.com/local/rsreu-schedule/internal/config"
 	"github.com/local/rsreu-schedule/internal/store"
 	"github.com/local/rsreu-schedule/internal/syncer"
@@ -27,12 +28,12 @@ type Server struct {
 	sessions map[string]time.Time
 	attempts map[string][]time.Time
 	rl       map[string][]time.Time // rate-limit публичных эндпоинтов: action|ip
-	catMu    sync.Mutex             // один поход за каталогом за раз
-	index    []byte                 // index.html с инъекцией конфига
+	cat      *catalog.Cache
+	index    []byte // index.html с инъекцией конфига
 }
 
-func New(env config.Env, st *store.Store, svc *syncer.Service) *Server {
-	s := &Server{env: env, st: st, svc: svc,
+func New(env config.Env, st *store.Store, svc *syncer.Service, cat *catalog.Cache) *Server {
+	s := &Server{env: env, st: st, svc: svc, cat: cat,
 		sessions: map[string]time.Time{}, attempts: map[string][]time.Time{},
 		rl: map[string][]time.Time{}}
 	s.loadIndex()
@@ -77,13 +78,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/status", s.auth(s.status))
 	mux.HandleFunc("GET /api/settings", s.auth(s.getSettings))
 	mux.HandleFunc("PUT /api/settings", s.auth(s.putSettings))
-	mux.HandleFunc("POST /api/feed/token", s.auth(s.rotateToken))
 	mux.HandleFunc("POST /api/sync", s.auth(s.sync))
+	mux.HandleFunc("GET /api/mirror", s.auth(s.mirror))
+	mux.HandleFunc("POST /api/mirror", s.auth(s.mirrorRun))
 	mux.HandleFunc("GET /api/events", s.auth(s.events))
 	mux.HandleFunc("GET /api/runs", s.auth(s.runs))
 	mux.HandleFunc("GET /api/export/csv", s.auth(s.exportCSV))
 	mux.HandleFunc("GET /api/subscriptions", s.auth(s.subscriptions))
 	mux.HandleFunc("DELETE /api/subscriptions/{id}", s.auth(s.deleteSubscription))
+	mux.HandleFunc("POST /api/subscriptions/{id}/token", s.auth(s.rotateSubToken))
 
 	// SPA + ассеты
 	mux.HandleFunc("/", s.static)

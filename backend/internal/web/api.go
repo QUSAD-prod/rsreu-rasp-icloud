@@ -15,21 +15,6 @@ import (
 	"github.com/local/rsreu-schedule/internal/syncer"
 )
 
-func (s *Server) feedURL() (string, string) {
-	cfg := s.st.Settings()
-	tok := cfg.FeedToken
-	if subs, err := s.st.Subscriptions(); err == nil {
-		for _, sub := range subs {
-			if sub.Faculty == cfg.Faculty && sub.Group == cfg.Group {
-				tok = sub.Token
-				break
-			}
-		}
-	}
-	httpURL := s.env.PublicBaseURL + "/feed/" + tok + ".ics"
-	return httpURL, "webcal://" + strings.TrimPrefix(strings.TrimPrefix(httpURL, "https://"), "http://")
-}
-
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	cfg := s.st.Settings()
 	now := time.Now().In(s.env.Loc)
@@ -43,14 +28,14 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	}
 	runs, _ := s.st.Runs(5)
 	subs, _ := s.st.Subscriptions()
-	url, webcal := s.feedURL()
+	ms, _ := s.svc.MirrorState()
 	writeJSON(w, 200, map[string]any{
 		"settings":      cfg,
 		"sync":          s.svc.State(),
 		"stats":         st,
 		"recent":        runs,
 		"subscriptions": len(subs),
-		"feed":          map[string]any{"url": url, "webcal": webcal},
+		"mirror":        ms,
 		"env": map[string]any{
 			"basePath": s.env.BasePath, "publicBaseUrl": s.env.PublicBaseURL,
 			"timezone": s.env.TZName, "sourceUrl": s.env.SourceURL,
@@ -64,24 +49,15 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
-	cur := s.st.Settings()
 	var in model.Settings
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "bad json"})
 		return
 	}
-	in.FeedToken = cur.FeedToken // токен меняется отдельным эндпоинтом
 	if err := in.Normalize(); err != nil {
 		writeJSON(w, 422, map[string]string{"error": err.Error()})
 		return
 	}
-	// группа админки тоже должна иметь подписку (новая — с новым токеном)
-	sub, _, err := s.st.EnsureSubscription(in.Faculty, in.Group, "", newToken())
-	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": err.Error()})
-		return
-	}
-	in.FeedToken = sub.Token
 	if err := s.st.SaveSettings(in); err != nil {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
@@ -91,29 +67,6 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, in)
-}
-
-func (s *Server) rotateToken(w http.ResponseWriter, r *http.Request) {
-	cfg := s.st.Settings()
-	tok := newToken()
-	if subs, err := s.st.Subscriptions(); err == nil {
-		for _, sub := range subs {
-			if sub.Faculty == cfg.Faculty && sub.Group == cfg.Group {
-				if err := s.st.SetSubscriptionToken(sub.ID, tok); err != nil {
-					writeJSON(w, 500, map[string]string{"error": err.Error()})
-					return
-				}
-				break
-			}
-		}
-	}
-	cfg.FeedToken = tok
-	if err := s.st.SaveSettings(cfg); err != nil {
-		writeJSON(w, 500, map[string]string{"error": err.Error()})
-		return
-	}
-	url, webcal := s.feedURL()
-	writeJSON(w, 200, map[string]any{"url": url, "webcal": webcal, "token": cfg.FeedToken})
 }
 
 func (s *Server) sync(w http.ResponseWriter, r *http.Request) {
@@ -187,6 +140,21 @@ func (s *Server) exportCSV(w http.ResponseWriter, r *http.Request) {
 		f.Offset += f.Limit
 	}
 	cw.Flush()
+}
+
+// GET /api/mirror — прогресс и история проходов зеркала
+func (s *Server) mirror(w http.ResponseWriter, r *http.Request) {
+	st, hist := s.svc.MirrorState()
+	writeJSON(w, 200, map[string]any{"state": st, "history": hist})
+}
+
+// POST /api/mirror — ручной полный проход
+func (s *Server) mirrorRun(w http.ResponseWriter, r *http.Request) {
+	if err := s.svc.TriggerMirror(); err != nil {
+		writeJSON(w, 409, map[string]string{"error": "проход зеркала уже выполняется"})
+		return
+	}
+	writeJSON(w, 202, map[string]any{"started": true})
 }
 
 // GET /feed/<token>.ics — публичная подписка для Apple Calendar

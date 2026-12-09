@@ -20,15 +20,21 @@ import (
 
 var ErrUnavailable = errors.New("источник недоступен")
 
+// ErrNoTable — страница настоящая, но таблицы расписания нет (каникулы/пустая
+// неделя): валидный пустой результат, а не сбой источника.
+var ErrNoTable = errors.New("пустая неделя: таблицы расписания нет")
+
 type Client struct {
 	BaseURL string
 	UA      string
 	Timeout time.Duration
 	Retries int
+	httpc   *http.Client
 }
 
 func New(baseURL, ua string, timeout time.Duration, retries int) *Client {
-	return &Client{BaseURL: baseURL, UA: ua, Timeout: timeout, Retries: retries}
+	return &Client{BaseURL: baseURL, UA: ua, Timeout: timeout, Retries: retries,
+		httpc: &http.Client{Timeout: timeout}}
 }
 
 type Week struct {
@@ -41,7 +47,6 @@ func (c *Client) FetchWeek(ctx context.Context, faculty, group string, weekStart
 	u := fmt.Sprintf("%s?faculty=%s&group=%s&date=%s", c.BaseURL,
 		url.QueryEscape(faculty), url.QueryEscape(group), weekStart.Format(model.DateFormat))
 
-	httpc := &http.Client{Timeout: c.Timeout}
 	var body string
 	var lastErr error
 
@@ -61,7 +66,7 @@ func (c *Client) FetchWeek(ctx context.Context, faculty, group string, weekStart
 		req.Header.Set("Accept", "text/html,application/xhtml+xml")
 		req.Header.Set("Accept-Language", "ru,en;q=0.8")
 
-		resp, err := httpc.Do(req)
+		resp, err := c.httpc.Do(req)
 		if err != nil {
 			lastErr = err
 			continue
@@ -85,7 +90,74 @@ func (c *Client) FetchWeek(ctx context.Context, faculty, group string, weekStart
 	if lastErr != nil {
 		return Week{}, fmt.Errorf("%w: %v", ErrUnavailable, lastErr)
 	}
-	return ParseWeek(body, weekStart, loc)
+	w, err := ParseWeek(body, weekStart, loc)
+	if errors.Is(err, ErrNoTable) {
+		return Week{Start: weekStart, End: weekStart.AddDate(0, 0, 6)}, nil
+	}
+	return w, err
+}
+
+// FetchGroupPage — страница группы без date: таблица текущей недели + select
+// со всеми доступными датами. Один запрос вместо двух на группу.
+func (c *Client) FetchGroupPage(ctx context.Context, faculty, group string) (string, error) {
+	u := fmt.Sprintf("%s?faculty=%s&group=%s", c.BaseURL,
+		url.QueryEscape(faculty), url.QueryEscape(group))
+	var lastErr error
+	for attempt := 0; attempt <= c.Retries; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(time.Duration(attempt*2) * time.Second):
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("User-Agent", c.UA)
+		req.Header.Set("Accept", "text/html,application/xhtml+xml")
+		resp, err := c.httpc.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		resp.Body.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 429 {
+				break
+			}
+			continue
+		}
+		return string(b), nil
+	}
+	return "", fmt.Errorf("%w: %v", ErrUnavailable, lastErr)
+}
+
+// ParseWeeks — доступные недели группы из select[name=date] (ISO-понедельники).
+// Диапазон у каждой группы/семестра свой, фиксированного числа недель нет.
+func ParseWeeks(htmlStr string) []string {
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(htmlStr))
+	if err != nil {
+		return nil
+	}
+	out := []string{}
+	doc.Find(`select[name="date"] option`).Each(func(_ int, o *goquery.Selection) {
+		v, ok := o.Attr("value")
+		if !ok || v == "" {
+			return
+		}
+		if _, err := time.Parse(model.DateFormat, v); err == nil {
+			out = append(out, v)
+		}
+	})
+	return out
 }
 
 // ─────────── парсинг ───────────
@@ -129,7 +201,10 @@ func ParseWeek(htmlStr string, weekStart time.Time, loc *time.Location) (Week, e
 			best, table = score, t
 		}
 	})
-	if table == nil || best < 2 {
+	if table == nil || best == 0 {
+		if doc.Find(`select[name="faculty"]`).Length() > 0 {
+			return Week{}, ErrNoTable
+		}
 		return Week{}, fmt.Errorf("%w: таблица расписания не найдена", ErrUnavailable)
 	}
 
