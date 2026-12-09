@@ -6,39 +6,26 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
-	"sort"
 	"strings"
 )
 
 const DateFormat = "2006-01-02"
 
 type Settings struct {
-	Enabled bool `json:"enabled"`
-
-	// times  = точные времена ("06:00","18:00")
-	// per_day = N равномерных проверок в день, старт с StartTime
-	ScheduleMode string   `json:"schedule_mode"`
-	Times        []string `json:"times"`
-	ChecksPerDay int      `json:"checks_per_day"`
-	StartTime    string   `json:"start_time"`
-
 	WindowBack    int `json:"window_back"`
 	WindowForward int `json:"window_forward"`
 
-	// keep_last | partial | warn
-	FailurePolicy string `json:"failure_policy"`
-
 	RequestTimeoutSec    int `json:"request_timeout_sec"`
 	Retries              int `json:"retries"`
-	WeekDelayMS          int `json:"week_delay_ms"`
 	AlarmMinutes         int `json:"alarm_minutes"`
 	ArchiveRetentionDays int `json:"archive_retention_days"`
 	BackupKeep           int `json:"backup_keep"`
 
-	// зеркало источника: все факультеты/группы/доступные даты, nightly
+	// зеркало источника: все факультеты/группы, nightly; подписки обновляются из него
 	MirrorEnabled bool   `json:"mirror_enabled"`
 	MirrorStart   string `json:"mirror_start"`
 	MirrorDelayMS int    `json:"mirror_delay_ms"`
+	MirrorWorkers int    `json:"mirror_workers"`
 }
 
 type Subscription struct {
@@ -53,61 +40,22 @@ type Subscription struct {
 
 func DefaultSettings() Settings {
 	return Settings{
-		Enabled:      true,
-		ScheduleMode: "times",
-		Times:        []string{"06:00"},
-		ChecksPerDay: 1, StartTime: "06:00",
 		WindowBack: 30, WindowForward: 30,
-		FailurePolicy:        "keep_last",
 		RequestTimeoutSec:    25,
 		Retries:              3,
-		WeekDelayMS:          900,
 		AlarmMinutes:         0,
 		ArchiveRetentionDays: 0,
 		BackupKeep:           3,
 		MirrorEnabled:        true,
 		MirrorStart:          "01:00",
 		MirrorDelayMS:        400,
+		MirrorWorkers:        6,
 	}
 }
 
 var hhmm = regexp.MustCompile(`^([01]\d|2[0-3]):[0-5]\d$`)
 
 func (s *Settings) Normalize() error {
-	if s.ScheduleMode != "times" && s.ScheduleMode != "per_day" {
-		return fmt.Errorf("schedule_mode: times | per_day")
-	}
-	if s.ScheduleMode == "times" {
-		clean := make([]string, 0, len(s.Times))
-		seen := map[string]bool{}
-		for _, t := range s.Times {
-			t = strings.TrimSpace(t)
-			if !hhmm.MatchString(t) {
-				return fmt.Errorf("время %q должно быть HH:MM", t)
-			}
-			if !seen[t] {
-				seen[t] = true
-				clean = append(clean, t)
-			}
-		}
-		if len(clean) == 0 {
-			return fmt.Errorf("укажите хотя бы одно время проверки")
-		}
-		sort.Strings(clean)
-		s.Times = clean
-	} else {
-		if s.ChecksPerDay < 1 || s.ChecksPerDay > 24 {
-			return fmt.Errorf("checks_per_day: 1..24")
-		}
-		if !hhmm.MatchString(s.StartTime) {
-			return fmt.Errorf("start_time должен быть HH:MM")
-		}
-	}
-	switch s.FailurePolicy {
-	case "keep_last", "partial", "warn":
-	default:
-		return fmt.Errorf("failure_policy: keep_last | partial | warn")
-	}
 	clamp := func(v, lo, hi, def int) int {
 		if v == 0 {
 			return def
@@ -124,7 +72,6 @@ func (s *Settings) Normalize() error {
 	s.WindowForward = clamp(s.WindowForward, 1, 365, 30)
 	s.RequestTimeoutSec = clamp(s.RequestTimeoutSec, 5, 120, 25)
 	s.Retries = clamp(s.Retries, 0, 6, 3)
-	s.WeekDelayMS = clamp(s.WeekDelayMS, 0, 10000, 900)
 	s.AlarmMinutes = clamp(s.AlarmMinutes, 0, 240, 0)
 	s.BackupKeep = clamp(s.BackupKeep, 1, 90, 3)
 	if s.ArchiveRetentionDays < 0 {
@@ -134,6 +81,7 @@ func (s *Settings) Normalize() error {
 		return fmt.Errorf("mirror_start должен быть HH:MM")
 	}
 	s.MirrorDelayMS = clamp(s.MirrorDelayMS, 100, 10000, 400)
+	s.MirrorWorkers = clamp(s.MirrorWorkers, 4, 8, 6)
 	return nil
 }
 

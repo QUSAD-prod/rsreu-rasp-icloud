@@ -202,3 +202,129 @@ func TestMigrateOldSchemaBackfill(t *testing.T) {
 		t.Fatalf("пре-бэкап не создан: %v %v", matches, err)
 	}
 }
+
+func TestReplaceWeekRecordsCoverage(t *testing.T) {
+	st := openTest(t)
+	if _, _, _, err := st.ReplaceWeek([]model.Lesson{lesson("2026-12-07", "08:10", "Матан", 0)},
+		"4", "882", "2026-12-07", "2026-12-13"); err != nil {
+		t.Fatal(err)
+	}
+	cov := st.CoveredWeeks("4", "882")
+	if !cov["2026-12-07"] || len(cov) != 1 {
+		t.Fatalf("покрытие: %v", cov)
+	}
+	total, newest := st.CoverageSummary()
+	if total != 1 || newest != "2026-12-07" {
+		t.Fatalf("summary=%d/%s, хочу 1/2026-12-07", total, newest)
+	}
+	// пустая неделя (каникулы) тоже покрывается
+	if _, _, _, err := st.ReplaceWeek(nil, "4", "882", "2026-12-14", "2026-12-20"); err != nil {
+		t.Fatal(err)
+	}
+	total, newest = st.CoverageSummary()
+	if total != 2 || newest != "2026-12-14" {
+		t.Fatalf("после пустой недели summary=%d/%s, хочу 2/2026-12-14", total, newest)
+	}
+	// повторный коммит той же недели не плодит строк
+	if _, _, _, err := st.ReplaceWeek(nil, "4", "882", "2026-12-07", "2026-12-13"); err != nil {
+		t.Fatal(err)
+	}
+	if total, _ = st.CoverageSummary(); total != 2 {
+		t.Fatalf("дубль покрытия: total=%d", total)
+	}
+	if cov := st.CoveredWeeks("4", "999"); len(cov) != 0 {
+		t.Fatalf("чужая группа покрыта: %v", cov)
+	}
+}
+
+// старые настройки (с подписочными полями, без mirror_workers) переживают обновление.
+func TestInitSettingsOldFormatMigration(t *testing.T) {
+	st := openTest(t)
+	old := `{"enabled":true,"schedule_mode":"times","times":["06:00"],"checks_per_day":1,
+		"start_time":"06:00","window_back":14,"window_forward":21,"failure_policy":"warn",
+		"request_timeout_sec":30,"retries":2,"week_delay_ms":900,"alarm_minutes":10,
+		"archive_retention_days":0,"backup_keep":5,"mirror_enabled":true,
+		"mirror_start":"02:30","mirror_delay_ms":500}`
+	if err := st.KVSet("settings", old); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InitSettings(model.DefaultSettings()); err != nil {
+		t.Fatal(err)
+	}
+	cfg := st.Settings()
+	if cfg.WindowBack != 14 || cfg.WindowForward != 21 || cfg.BackupKeep != 5 ||
+		cfg.RequestTimeoutSec != 30 || cfg.Retries != 2 || cfg.AlarmMinutes != 10 {
+		t.Fatalf("старые значения потеряны: %+v", cfg)
+	}
+	if !cfg.MirrorEnabled || cfg.MirrorStart != "02:30" || cfg.MirrorDelayMS != 500 {
+		t.Fatalf("mirror-настройки потеряны: %+v", cfg)
+	}
+	if cfg.MirrorWorkers != 6 {
+		t.Fatalf("mirror_workers не добит дефолтом: %d", cfg.MirrorWorkers)
+	}
+	if err := cfg.Normalize(); err != nil {
+		t.Fatalf("Normalize после миграции: %v", err)
+	}
+	// совсем старая БД без mirror-полей
+	if err := st.KVSet("settings", `{"enabled":true,"window_back":30}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InitSettings(model.DefaultSettings()); err != nil {
+		t.Fatal(err)
+	}
+	cfg = st.Settings()
+	if !cfg.MirrorEnabled || cfg.MirrorStart != "01:00" || cfg.MirrorDelayMS != 400 || cfg.MirrorWorkers != 6 {
+		t.Fatalf("mirror-дефолты не проставлены: %+v", cfg)
+	}
+}
+
+// обновление со старой версии: покрытие недель восстанавливается из events,
+// чтобы первый проход после апдейта не был полным заново.
+func TestBackfillCoverageFromEvents(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := st.ReplaceWeek([]model.Lesson{
+		lesson("2026-12-07", "08:10", "Матан", 0),
+		lesson("2026-12-09", "10:00", "Физика", 0),
+	}, "4", "882", "2026-12-07", "2026-12-13"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := st.ReplaceWeek(nil, "4", "882", "2026-12-14", "2026-12-20"); err != nil {
+		t.Fatal(err)
+	}
+	// имитируем старую БД: события есть, таблицы покрытия нет
+	if _, err := st.db.Exec(`DELETE FROM mirror_weeks`); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	st2, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+	cov := st2.CoveredWeeks("4", "882")
+	if !cov["2026-12-07"] {
+		t.Fatalf("неделя с парами не восстановлена: %v", cov)
+	}
+	if cov["2026-12-14"] {
+		t.Fatal("пустая неделя не должна выводиться из events")
+	}
+	total, newest := st2.CoverageSummary()
+	if total != 1 || newest != "2026-12-07" {
+		t.Fatalf("summary=%d/%s, хочу 1/2026-12-07", total, newest)
+	}
+	// повторное открытие не плодит строк
+	st2.Close()
+	st3, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st3.Close()
+	if total, _ := st3.CoverageSummary(); total != 1 {
+		t.Fatalf("дубли при повторной миграции: %d", total)
+	}
+}

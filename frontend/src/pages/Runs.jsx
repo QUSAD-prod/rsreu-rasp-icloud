@@ -15,7 +15,7 @@ export default function Runs() {
   return (
     <Card>
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <Title sub="История обращений к источнику (последние 300)">Прогоны</Title>
+        <Title sub="Проходы зеркала по группам, регистрации и пересборки фидов (последние 300)">Прогоны</Title>
         <div className="flex items-center gap-3">
           <Toggle checked={auto} onChange={setAuto} label="автообновление" />
           <Button onClick={load}>Обновить</Button>

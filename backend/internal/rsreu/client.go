@@ -20,6 +20,9 @@ import (
 
 var ErrUnavailable = errors.New("источник недоступен")
 
+// ErrClientError — HTTP 4xx (кроме 429): повторять бессмысленно.
+var ErrClientError = errors.New("ошибка клиента HTTP 4xx")
+
 // ErrNoTable — страница настоящая, но таблицы расписания нет (каникулы/пустая
 // неделя): валидный пустой результат, а не сбой источника.
 var ErrNoTable = errors.New("пустая неделя: таблицы расписания нет")
@@ -34,7 +37,15 @@ type Client struct {
 
 func New(baseURL, ua string, timeout time.Duration, retries int) *Client {
 	return &Client{BaseURL: baseURL, UA: ua, Timeout: timeout, Retries: retries,
-		httpc: &http.Client{Timeout: timeout}}
+		httpc: &http.Client{
+			Timeout: timeout,
+			// дефолтных 2 idle-соединений на хост не хватает параллельным воркерам
+			Transport: &http.Transport{
+				MaxIdleConns:        32,
+				MaxIdleConnsPerHost: 16,
+				IdleConnTimeout:     90 * time.Second,
+			},
+		}}
 }
 
 type Week struct {
@@ -78,17 +89,18 @@ func (c *Client) FetchWeek(ctx context.Context, faculty, group string, weekStart
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
 			if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 429 {
+				lastErr = fmt.Errorf("%w: HTTP %d", ErrClientError, resp.StatusCode)
 				break // 4xx не ретраим
 			}
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
 			continue
 		}
 		body, lastErr = string(b), nil
 		break
 	}
 	if lastErr != nil {
-		return Week{}, fmt.Errorf("%w: %v", ErrUnavailable, lastErr)
+		return Week{}, fmt.Errorf("%w: %w", ErrUnavailable, lastErr)
 	}
 	w, err := ParseWeek(body, weekStart, loc)
 	if errors.Is(err, ErrNoTable) {
@@ -129,15 +141,16 @@ func (c *Client) FetchGroupPage(ctx context.Context, faculty, group string) (str
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
 			if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 429 {
+				lastErr = fmt.Errorf("%w: HTTP %d", ErrClientError, resp.StatusCode)
 				break
 			}
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
 			continue
 		}
 		return string(b), nil
 	}
-	return "", fmt.Errorf("%w: %v", ErrUnavailable, lastErr)
+	return "", fmt.Errorf("%w: %w", ErrUnavailable, lastErr)
 }
 
 // ParseWeeks — доступные недели группы из select[name=date] (ISO-понедельники).

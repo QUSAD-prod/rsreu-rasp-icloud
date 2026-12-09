@@ -80,6 +80,9 @@ func (c *Client) FetchCatalog(ctx context.Context, faculty string) (faculties, g
 		return nil, nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != 429 {
+			return nil, nil, fmt.Errorf("%w: %w: HTTP %d", ErrUnavailable, ErrClientError, resp.StatusCode)
+		}
 		return nil, nil, fmt.Errorf("%w: HTTP %d", ErrUnavailable, resp.StatusCode)
 	}
 	return ParseCatalog(string(b))

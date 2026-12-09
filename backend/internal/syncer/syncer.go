@@ -60,6 +60,9 @@ type Service struct {
 	gmu     sync.Mutex
 	groupMu map[string]*sync.Mutex
 
+	pauseMu    sync.Mutex
+	pauseUntil time.Time
+
 	pruneID  cron.EntryID
 	backupID cron.EntryID
 	mirrorID cron.EntryID
@@ -76,6 +79,13 @@ func New(env config.Env, st *store.Store, cat *catalog.Cache) *Service {
 	}
 	s.state.SourceState = "unknown"
 	s.state.LastSuccess = st.LastSuccess()
+	if raw, ok := st.KVGet("mirror:last_ok"); ok {
+		if t, err := time.Parse(time.RFC3339, raw); err == nil {
+			if cur, err2 := time.Parse(time.RFC3339, s.state.LastSuccess); err2 != nil || t.After(cur) {
+				s.state.LastSuccess = raw
+			}
+		}
+	}
 	if ms, _ := s.MirrorState(); ms.Running {
 		ms.Running = false
 		ms.Interrupted = true
@@ -126,7 +136,15 @@ func (s *Service) Start() {
 		log.Printf("планировщик: %v", err)
 	}
 	if s.env.RunOnStart {
-		go func() { time.Sleep(20 * time.Second); s.Run("startup") }()
+		go func() {
+			time.Sleep(20 * time.Second)
+			// бэкап пуст/отстал → сходу полный проход; свежий → только пересборка фидов
+			if full, _ := s.mirrorMode(time.Now().In(s.env.Loc)); full {
+				s.MirrorPass("startup", nil)
+			} else {
+				s.Run("startup")
+			}
+		}()
 	}
 }
 
@@ -139,7 +157,7 @@ func (s *Service) State() State {
 	st.Running = s.running.Load()
 	st.NextRuns = nil
 	for _, e := range s.cr.Entries() {
-		if e.ID == s.pruneID || e.ID == s.backupID || e.ID == s.mirrorID {
+		if e.ID == s.pruneID || e.ID == s.backupID {
 			continue
 		}
 		st.NextRuns = append(st.NextRuns, e.Next.In(s.env.Loc).Format(time.RFC3339))
@@ -164,49 +182,10 @@ func (s *Service) Reschedule() error {
 		m, _ := strconv.Atoi(p[1])
 		s.mirrorID, _ = s.cr.AddFunc(fmt.Sprintf("%d %d * * *", m, h), func() { go s.MirrorPass("cron", nil) })
 	}
-
-	if cfg.Enabled {
-		for _, spec := range specs(cfg) {
-			if _, err := s.cr.AddFunc(spec, func() { s.Run("cron") }); err != nil {
-				s.cr.Start()
-				return err
-			}
-		}
-	}
 	s.cr.Start()
-	log.Printf("планировщик: режим=%s проверок/день=%d (%s)",
-		cfg.ScheduleMode, len(specs(cfg)), strings.Join(specs(cfg), ", "))
+	log.Printf("планировщик: зеркало=%v в %s, бэкап в 03:30, чистка архива в 04:00",
+		cfg.MirrorEnabled, cfg.MirrorStart)
 	return nil
-}
-
-func specs(cfg model.Settings) []string {
-	if cfg.ScheduleMode == "times" {
-		out := make([]string, 0, len(cfg.Times))
-		for _, t := range cfg.Times {
-			p := strings.Split(t, ":")
-			h, _ := strconv.Atoi(p[0])
-			m, _ := strconv.Atoi(p[1])
-			out = append(out, fmt.Sprintf("%d %d * * *", m, h))
-		}
-		return out
-	}
-	// per_day: N равномерных проверок от StartTime
-	p := strings.Split(cfg.StartTime, ":")
-	h, _ := strconv.Atoi(p[0])
-	m, _ := strconv.Atoi(p[1])
-	startMin := h*60 + m
-	step := 1440 / cfg.ChecksPerDay
-	seen := map[string]bool{}
-	out := []string{}
-	for i := 0; i < cfg.ChecksPerDay; i++ {
-		t := (startMin + i*step) % 1440
-		spec := fmt.Sprintf("%d %d * * *", t%60, t/60)
-		if !seen[spec] {
-			seen[spec] = true
-			out = append(out, spec)
-		}
-	}
-	return out
 }
 
 // ICSFor возвращает путь и ETag фида конкретной группы.
@@ -230,8 +209,8 @@ func (s *Service) RemoveFeed(faculty, group string) {
 	}
 }
 
-// Run — полный прогон по всем подпискам. Single-flight; зеркало держит гейт
-// только на время одной группы, поэтому ждём освобождения до 90 секунд.
+// Run — пересборка календарей всех подписок из общего бэкапа, без запросов
+// к источнику. Источник ходит только зеркало (ночью/вручную/при регистрации).
 func (s *Service) Run(trigger string) {
 	deadline := time.Now().Add(90 * time.Second)
 	for !s.running.CompareAndSwap(false, true) {
@@ -253,182 +232,104 @@ func (s *Service) Run(trigger string) {
 	s.state.Groups = len(subs)
 	s.mu.Unlock()
 
-	if len(subs) == 0 {
-		log.Println("нет подписок — синхронизировать нечего")
-		return
-	}
-
-	client := rsreu.New(s.env.SourceURL, s.env.UserAgent,
-		time.Duration(cfg.RequestTimeoutSec)*time.Second, cfg.Retries)
-
-	okGroups, downGroups, totalEvents := 0, 0, 0
-	for i, sub := range subs {
-		if i > 0 {
-			time.Sleep(time.Duration(cfg.WeekDelayMS) * time.Millisecond)
+	rebuilt, failed := 0, 0
+	for _, sub := range subs {
+		if err := s.rebuildICS(cfg, sub); err != nil {
+			log.Printf("ICS %s: %v", sub.Group, err)
+			failed++
+			continue
 		}
-		down := s.runGroup(client, cfg, sub, trigger)
-		if down {
-			downGroups++
-		} else {
-			okGroups++
-		}
+		rebuilt++
+		s.st.TouchSubscription(sub.ID, time.Now().In(s.env.Loc).Format(time.RFC3339))
 	}
 
 	s.mu.RLock()
+	totalEvents := 0
 	for _, fi := range s.feeds {
 		totalEvents += fi.events
 	}
 	s.mu.RUnlock()
 
 	now := time.Now().In(s.env.Loc).Format(time.RFC3339)
+	msg := fmt.Sprintf("фиды пересобраны из бэкапа: %d групп (сбоев %d), событий: %d",
+		rebuilt, failed, totalEvents)
 	s.mu.Lock()
 	s.state.LastCheck = now
-	if downGroups > 0 {
-		s.state.SourceState = "down"
-	} else {
-		s.state.SourceState = "ok"
-		s.state.LastSuccess = now
-	}
 	s.state.ICSEvents = totalEvents
 	s.state.ICSUpdated = now
-	s.state.Message = fmt.Sprintf("групп: %d (ok %d, сбоев %d), событий в фидах: %d",
-		len(subs), okGroups, downGroups, totalEvents)
+	s.state.Message = msg
 	s.mu.Unlock()
-	log.Printf("прогон[%s]: %s", trigger, s.state.Message)
-}
 
-// runGroup синхронизирует одну группу; возвращает true, если источник недоступен.
-func (s *Service) runGroup(client *rsreu.Client, cfg model.Settings, sub model.Subscription, trigger string) bool {
-	m := s.groupLock(sub.Faculty, sub.Group)
-	m.Lock()
-	defer m.Unlock()
-
-	now := time.Now().In(s.env.Loc)
-	run := model.Run{Faculty: sub.Faculty, Group: sub.Group,
-		StartedAt: now.Format(time.RFC3339), Status: "running", Trigger: trigger}
+	run := model.Run{StartedAt: now, Status: "running", Trigger: trigger}
 	run.ID, _ = s.st.AddRun(run)
-
-	from := now.AddDate(0, 0, -cfg.WindowBack)
-	to := now.AddDate(0, 0, cfg.WindowForward)
-	weeks := []time.Time{}
-	for w := rsreu.MondayOf(from); !w.After(to); w = w.AddDate(0, 0, 7) {
-		weeks = append(weeks, w)
-	}
-
-	type result struct {
-		wk  rsreu.Week
-		err error
-	}
-	results := make([]result, 0, len(weeks))
-	ctx, cancel := context.WithTimeout(context.Background(),
-		time.Duration(len(weeks)*(cfg.RequestTimeoutSec*(cfg.Retries+1)+10))*time.Second)
-	defer cancel()
-
-	for i, w := range weeks {
-		if i > 0 {
-			time.Sleep(time.Duration(cfg.WeekDelayMS) * time.Millisecond)
-		}
-		wk, err := client.FetchWeek(ctx, sub.Faculty, sub.Group, w, s.env.Loc)
-		results = append(results, result{wk, err})
-		if err != nil {
-			log.Printf("группа %s неделя %s: %v", sub.Group, w.Format(model.DateFormat), err)
-		}
-	}
-
-	for _, r := range results {
-		if r.err != nil {
-			run.WeeksFailed++
-			if run.Message == "" {
-				run.Message = r.err.Error()
-			}
-		} else {
-			run.WeeksOK++
-		}
-	}
-
-	down := run.WeeksFailed > 0
-	commit := true
-	switch cfg.FailurePolicy {
-	case "keep_last":
-		commit = !down // НИЧЕГО не трогаем, если хоть одна неделя не получена
-	case "partial", "warn":
-		commit = run.WeeksOK > 0
-	}
-
-	dbErr := false
-	if commit {
-		for _, r := range results {
-			if r.err != nil {
-				continue
-			}
-			a, u, d, err := s.st.ReplaceWeek(r.wk.Lessons, sub.Faculty, sub.Group,
-				r.wk.Start.Format(model.DateFormat), r.wk.End.Format(model.DateFormat))
-			if err != nil {
-				dbErr = true
-				log.Printf("БД: %v", err)
-				run.Message = strings.TrimSpace(run.Message + " | БД: " + err.Error())
-				continue
-			}
-			run.Added += a
-			run.Updated += u
-			run.Removed += d
-		}
-	}
-
-	rebuild := !down || cfg.FailurePolicy == "partial" || cfg.FailurePolicy == "warn"
-	if rebuild {
-		if err := s.rebuildICS(cfg, sub, down && cfg.FailurePolicy == "warn"); err != nil {
-			log.Printf("ICS: %v", err)
-			run.Message = strings.TrimSpace(run.Message + " | ICS: " + err.Error())
-		}
-	}
-
-	switch {
-	case run.WeeksFailed == 0 && !dbErr:
-		run.Status = "success"
-		run.Message = fmt.Sprintf("недель: %d, +%d ~%d −%d", run.WeeksOK, run.Added, run.Updated, run.Removed)
-	case run.WeeksOK == 0:
-		run.Status = "failed"
-	default:
+	run.Status = "success"
+	if failed > 0 {
 		run.Status = "partial"
-		run.Message = strings.TrimSpace(fmt.Sprintf("недель: %d, +%d ~%d −%d", run.WeeksOK, run.Added, run.Updated, run.Removed) + " " + run.Message)
 	}
-	if down && cfg.FailurePolicy == "keep_last" {
-		run.Message = "источник недоступен → календарь и архив не изменены (keep_last). " + run.Message
-	}
-	run.FinishedAt = time.Now().In(s.env.Loc).Format(time.RFC3339)
+	run.Message = msg
+	run.FinishedAt = now
 	_ = s.st.FinishRun(run)
-	if !down {
-		s.st.TouchSubscription(sub.ID, run.FinishedAt)
-	}
-	log.Printf("прогон[%s] группа %s %s: %s", trigger, sub.Group, run.Status, run.Message)
-	return down
+	log.Printf("прогон[%s]: %s", trigger, msg)
 }
 
-// TriggerGroup — догоняющий прогон новой подписки. Если общий прогон занят,
-// ждёт освобождения (до 30 минут), чтобы паузы между запросами остались глобальными.
+// TriggerGroup — новая подписка. Группа уже покрыта бэкапом → фид сразу
+// пересобирается из него; иначе одиночный проход группы по источнику.
 func (s *Service) TriggerGroup(sub model.Subscription) {
 	go func() {
-		deadline := time.Now().Add(30 * time.Minute)
-		for !s.running.CompareAndSwap(false, true) {
-			if time.Now().After(deadline) {
-				log.Printf("догон группы %s: прогон занят слишком долго, пропускаю", sub.Group)
+		cfg := s.st.Settings()
+		defer func() {
+			s.mu.Lock()
+			s.state.Groups++
+			s.mu.Unlock()
+		}()
+
+		if len(s.st.CoveredWeeks(sub.Faculty, sub.Group)) > 0 {
+			if err := s.rebuildICS(cfg, sub); err != nil {
+				log.Printf("догон группы %s: ICS: %v", sub.Group, err)
 				return
 			}
-			time.Sleep(5 * time.Second)
+			s.st.TouchSubscription(sub.ID, time.Now().In(s.env.Loc).Format(time.RFC3339))
+			log.Printf("догон группы %s: фид пересобран из бэкапа", sub.Group)
+			return
 		}
-		defer s.running.Store(false)
-		cfg := s.st.Settings()
+
+		now := time.Now().In(s.env.Loc)
+		run := model.Run{Faculty: sub.Faculty, Group: sub.Group,
+			StartedAt: now.Format(time.RFC3339), Status: "running", Trigger: "register"}
+		run.ID, _ = s.st.AddRun(run)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
 		client := rsreu.New(s.env.SourceURL, s.env.UserAgent,
-			time.Duration(cfg.RequestTimeoutSec)*time.Second, cfg.Retries)
-		s.runGroup(client, cfg, sub, "register")
-		s.mu.Lock()
-		s.state.Groups++
-		s.mu.Unlock()
+			time.Duration(cfg.RequestTimeoutSec)*time.Second, 0)
+		delay := time.Duration(cfg.MirrorDelayMS) * time.Millisecond
+		a, u, d, wok, wfail, ok := s.mirrorGroup(ctx, client, sub.Faculty, sub.Group, delay, true)
+		run.Added, run.Updated, run.Removed = a, u, d
+		run.WeeksOK, run.WeeksFailed = wok, wfail
+		switch {
+		case ok && wfail == 0:
+			run.Status = "success"
+			run.Message = fmt.Sprintf("недель: %d, +%d ~%d −%d", wok, a, u, d)
+		case wok > 0:
+			run.Status = "partial"
+			run.Message = fmt.Sprintf("недель: %d (сбоев %d), +%d ~%d −%d", wok, wfail, a, u, d)
+		default:
+			run.Status = "failed"
+			run.Message = "группа не получена из источника"
+		}
+		if err := s.rebuildICS(cfg, sub); err != nil {
+			log.Printf("догон группы %s: ICS: %v", sub.Group, err)
+		}
+		run.FinishedAt = time.Now().In(s.env.Loc).Format(time.RFC3339)
+		_ = s.st.FinishRun(run)
+		if ok {
+			s.st.TouchSubscription(sub.ID, run.FinishedAt)
+		}
+		log.Printf("догон группы %s: %s", sub.Group, run.Status)
 	}()
 }
 
-func (s *Service) rebuildICS(cfg model.Settings, sub model.Subscription, withWarning bool) error {
+func (s *Service) rebuildICS(cfg model.Settings, sub model.Subscription) error {
 	now := time.Now().In(s.env.Loc)
 	from := now.AddDate(0, 0, -cfg.WindowBack).Format(model.DateFormat)
 	to := now.AddDate(0, 0, cfg.WindowForward).Format(model.DateFormat)
@@ -468,17 +369,6 @@ func (s *Service) rebuildICS(cfg model.Settings, sub model.Subscription, withWar
 			AlarmMinutes: cfg.AlarmMinutes,
 		})
 	}
-	if withWarning {
-		t := now.Truncate(time.Hour).Add(time.Hour)
-		events = append(events, ical.Event{
-			UID:   "rsreu-warning-" + sub.Group + "@rsreu-schedule",
-			Start: t, End: t.Add(30 * time.Minute),
-			Summary:     "⚠️ Расписание не обновлено: сайт РГРТУ недоступен",
-			Description: "Показаны последние успешно загруженные пары. Последняя проверка: " + now.Format("02.01 15:04"),
-			Sequence:    int(now.Unix() / 3600),
-		})
-	}
-
 	// имя календаря — номер группы, на которую оформлена подписка
 	label := sub.Label
 	if label == "" {

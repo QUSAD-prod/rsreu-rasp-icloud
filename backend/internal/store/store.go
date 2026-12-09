@@ -73,6 +73,14 @@ CREATE TABLE IF NOT EXISTS subscriptions (
   last_sync_at TEXT NOT NULL DEFAULT '',
   UNIQUE(faculty, group_id)
 );
+CREATE TABLE IF NOT EXISTS mirror_weeks (
+  faculty    TEXT NOT NULL,
+  group_id   TEXT NOT NULL,
+  week_start TEXT NOT NULL,
+  fetched_at TEXT NOT NULL,
+  lessons    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (faculty, group_id, week_start)
+);
 `
 
 func Open(dir string) (*Store, error) {
@@ -185,9 +193,62 @@ func (s *Store) migrate() error {
 		CREATE INDEX IF NOT EXISTS ix_events_fg    ON events(faculty, group_id, date);`); err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`INSERT INTO kv(key,value) VALUES('schema_version','2')
+	if err := s.backfillCoverage(); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO kv(key,value) VALUES('schema_version','3')
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value`)
 	return err
+}
+
+// backfillCoverage — при обновлении со старой версии: недели, уже сохранённые
+// в events, помечаем покрытыми, чтобы первый проход не был полным заново.
+// Пустые недели (каникулы) из events не вывести — их догонит инкрементальный проход.
+func (s *Store) backfillCoverage() error {
+	var mw, ev int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM mirror_weeks`).Scan(&mw); err != nil {
+		return err
+	}
+	if mw > 0 {
+		return nil
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&ev); err != nil {
+		return err
+	}
+	if ev == 0 {
+		return nil
+	}
+	rows, err := s.db.Query(`SELECT DISTINCT faculty, group_id, date FROM events WHERE faculty != '' AND group_id != ''`)
+	if err != nil {
+		return err
+	}
+	type key struct{ f, g, w string }
+	counts := map[key]int{}
+	for rows.Next() {
+		var f, g, d string
+		if err := rows.Scan(&f, &g, &d); err != nil {
+			rows.Close()
+			return err
+		}
+		t, err := time.Parse(model.DateFormat, d)
+		if err != nil {
+			continue
+		}
+		monday := t.AddDate(0, 0, -((int(t.Weekday())+6)%7)).Format(model.DateFormat)
+		counts[key{f, g, monday}]++
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	for k, n := range counts {
+		if _, err := s.db.Exec(`INSERT OR IGNORE INTO mirror_weeks(faculty,group_id,week_start,fetched_at,lessons)
+			VALUES(?,?,?,?,?)`, k.f, k.g, k.w, now, n); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ─────────── settings ───────────
@@ -212,6 +273,9 @@ func (s *Store) InitSettings(def model.Settings) error {
 			}
 			if cur.MirrorDelayMS == 0 {
 				cur.MirrorDelayMS = def.MirrorDelayMS
+			}
+			if cur.MirrorWorkers == 0 {
+				cur.MirrorWorkers = def.MirrorWorkers
 			}
 			s.cfg = &cur
 			return nil
@@ -442,7 +506,42 @@ func (s *Store) ReplaceWeek(lessons []model.Lesson, faculty, group, from, to str
 			removed++
 		}
 	}
+	// покрытие недели фиксируем в той же транзакции: инкрементальный проход
+	// пропускает только недели, реально сохранённые в бэкап
+	if _, err := tx.Exec(`INSERT INTO mirror_weeks(faculty,group_id,week_start,fetched_at,lessons)
+		VALUES(?,?,?,?,?)
+		ON CONFLICT(faculty,group_id,week_start) DO UPDATE SET fetched_at=excluded.fetched_at, lessons=excluded.lessons`,
+		faculty, group, from, now, len(lessons)); err != nil {
+		return 0, 0, 0, err
+	}
 	return added, updated, removed, tx.Commit()
+}
+
+// ─────────── покрытие зеркала ───────────
+
+// CoveredWeeks — недели группы, уже сохранённые в бэкап (включая пустые).
+func (s *Store) CoveredWeeks(faculty, group string) map[string]bool {
+	out := map[string]bool{}
+	rows, err := s.db.Query(`SELECT week_start FROM mirror_weeks WHERE faculty=? AND group_id=?`, faculty, group)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var w string
+		if rows.Scan(&w) == nil {
+			out[w] = true
+		}
+	}
+	return out
+}
+
+// CoverageSummary — всего покрытых недель и самая свежая из них.
+func (s *Store) CoverageSummary() (int, string) {
+	var total int
+	var newest string
+	s.db.QueryRow(`SELECT COUNT(*), COALESCE(MAX(week_start),'') FROM mirror_weeks`).Scan(&total, &newest)
+	return total, newest
 }
 
 const cols = `id,uid,faculty,group_id,date,start_time,end_time,kind,subject,subgroup,teacher,room,raw,

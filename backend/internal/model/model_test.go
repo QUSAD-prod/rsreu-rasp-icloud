@@ -36,11 +36,6 @@ func TestNormalizeBackupKeepClamp(t *testing.T) {
 
 func TestNormalizeRejects(t *testing.T) {
 	for _, mut := range []func(*Settings){
-		func(s *Settings) { s.ScheduleMode = "hourly" },
-		func(s *Settings) { s.Times = []string{"25:00"} },
-		func(s *Settings) { s.Times = nil },
-		func(s *Settings) { s.FailurePolicy = "yolo" },
-		func(s *Settings) { s.ScheduleMode = "per_day"; s.ChecksPerDay = 25 },
 		func(s *Settings) { s.MirrorStart = "25:00" },
 	} {
 		s := DefaultSettings()
@@ -48,6 +43,25 @@ func TestNormalizeRejects(t *testing.T) {
 		if err := s.Normalize(); err == nil {
 			t.Fatalf("ожидалась ошибка для %+v", s)
 		}
+	}
+}
+
+func TestNormalizeMirrorWorkersClamp(t *testing.T) {
+	s := DefaultSettings()
+	s.MirrorWorkers = 0
+	s.Normalize()
+	if s.MirrorWorkers != 6 {
+		t.Fatalf("mirror_workers=0 должен стать 6, got %d", s.MirrorWorkers)
+	}
+	s.MirrorWorkers = 2
+	s.Normalize()
+	if s.MirrorWorkers != 4 {
+		t.Fatalf("mirror_workers=2 должен стать 4, got %d", s.MirrorWorkers)
+	}
+	s.MirrorWorkers = 64
+	s.Normalize()
+	if s.MirrorWorkers != 8 {
+		t.Fatalf("mirror_workers=64 должен стать 8, got %d", s.MirrorWorkers)
 	}
 }
 

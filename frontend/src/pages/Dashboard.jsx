@@ -20,11 +20,11 @@ export default function Dashboard() {
   useEffect(() => { load(); const t = setInterval(load, 10000); return () => clearInterval(t) }, [load])
 
   const run = async () => {
-    try { await api('/api/sync', { method: 'POST', body: {} }); toast('Прогон подписок запущен'); setTimeout(load, 1500) }
+    try { await api('/api/sync', { method: 'POST', body: {} }); toast('Пересборка подписок из бэкапа запущена'); setTimeout(load, 1500) }
     catch (e) { toast(e.message, 'warn') }
   }
   const mirror = async () => {
-    try { await api('/api/mirror', { method: 'POST', body: {} }); toast('Полный проход зеркала запущен'); setTimeout(load, 1500) }
+    try { await api('/api/mirror', { method: 'POST', body: {} }); toast('Проход зеркала запущен'); setTimeout(load, 1500) }
     catch (e) { toast(e.message, 'warn') }
   }
 
@@ -71,15 +71,17 @@ export default function Dashboard() {
 
       <Card delay={.15}>
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <Title sub="Все факультеты, группы и доступные даты источника — смотрется в «Архиве»">Зеркало источника</Title>
+          <Title sub="Все факультеты и группы; прошлые недели из бэкапа не переспрашиваются — смотрется в «Архиве»">Зеркало источника</Title>
           <Button onClick={mirror} disabled={m.running}><Icon name="refresh" /> Запустить проход сейчас</Button>
         </div>
         {m.running ? (
           <div>
             <div className="mb-2 flex flex-wrap items-center gap-3 text-sm text-slate-300">
+              <Badge tone={m.mode === 'full' ? 'warn' : 'info'}>{m.mode === 'full' ? 'полный проход' : 'новые недели'}</Badge>
               <span className="text-white">{done} / {m.groups_total} групп</span>
               <span>недель {m.weeks_ok} (сбоев {m.weeks_failed})</span>
               <span>+{m.added} ~{m.updated} −{m.removed}</span>
+              <span className="text-xs text-slate-400">потоков {m.workers || '—'}</span>
               <span className="ml-auto text-xs text-slate-400">осталось ≈ {eta(m.eta_sec)}</span>
             </div>
             <div className="h-2 overflow-hidden rounded-full bg-white/10">
@@ -92,6 +94,7 @@ export default function Dashboard() {
             {m.finished_at ? (
               <>
                 <Badge tone={m.groups_failed ? 'warn' : 'ok'}>{m.interrupted ? 'прерван' : 'завершён'}</Badge>
+                {m.mode && <Badge tone={m.mode === 'full' ? 'warn' : 'info'}>{m.mode === 'full' ? 'полный' : 'новые недели'}</Badge>}
                 <span>{m.groups_done}/{m.groups_total} групп · недель {m.weeks_ok} · +{m.added} ~{m.updated} −{m.removed}</span>
                 <span className="text-xs text-slate-500">проход {fmtDT(m.started_at)} → {fmtDT(m.finished_at)}</span>
               </>
@@ -101,7 +104,7 @@ export default function Dashboard() {
       </Card>
 
       <Card delay={.21}>
-        <Title sub={`Следующие проверки подписок: ${s.sync.next_runs?.map(fmtDT).join(', ') || '—'}`}>Последние прогоны подписок</Title>
+        <Title sub={`Следующий проход зеркала: ${s.sync.next_runs?.map(fmtDT).join(', ') || '—'}`}>Последние операции</Title>
         <div className="space-y-2">
           {(s.recent || []).length === 0 ? <Empty>Пока пусто</Empty> : (s.recent || []).map((r) => (
             <div key={r.id} className="glass-soft flex flex-wrap items-center gap-3 p-3 text-sm">
