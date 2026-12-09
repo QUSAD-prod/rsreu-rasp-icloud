@@ -1,0 +1,166 @@
+package store
+
+import (
+	"database/sql"
+	"path/filepath"
+	"testing"
+
+	"github.com/local/rsreu-schedule/internal/model"
+)
+
+func openTest(t *testing.T) *Store {
+	t.Helper()
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if err := st.InitSettings(model.DefaultSettings()); err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+func lesson(date, start, subject string, slot int) model.Lesson {
+	return model.Lesson{Date: date, Start: start, End: "09:45", Kind: "Лек", Subject: subject, Slot: slot}
+}
+
+func TestReplaceWeekGroupIsolation(t *testing.T) {
+	st := openTest(t)
+	a := []model.Lesson{lesson("2026-12-07", "08:10", "Матан", 0)}
+	b := []model.Lesson{lesson("2026-12-07", "08:10", "Физика", 0)}
+
+	if _, _, _, err := st.ReplaceWeek(a, "4", "882", "2026-12-07", "2026-12-13"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := st.ReplaceWeek(b, "4", "883", "2026-12-07", "2026-12-13"); err != nil {
+		t.Fatal(err)
+	}
+
+	// неделя группы 882 опустела — события 883 не должны быть сняты
+	_, _, rem, err := st.ReplaceWeek(nil, "4", "882", "2026-12-07", "2026-12-13")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rem != 1 {
+		t.Fatalf("removed=%d, want 1", rem)
+	}
+	items, total, err := st.Events(Filter{Faculty: "4", Group: "883"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 || !items[0].Active || items[0].Subject != "Физика" {
+		t.Fatalf("группа 883 пострадала: total=%d items=%+v", total, items)
+	}
+	items, total, _ = st.Events(Filter{Faculty: "4", Group: "882", IncludeRemoved: true})
+	if total != 1 || items[0].Active {
+		t.Fatalf("882 должна быть снята: total=%d items=%+v", total, items)
+	}
+
+	// повторный возврат той же пары оживляет её без дубля
+	add, _, _, err := st.ReplaceWeek(a, "4", "882", "2026-12-07", "2026-12-13")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if add != 1 {
+		t.Fatalf("add=%d, want 1 (reactivation)", add)
+	}
+	_, total, _ = st.Events(Filter{Faculty: "4", Group: "882", IncludeRemoved: true})
+	if total != 1 {
+		t.Fatalf("дубль при возврате пары: total=%d", total)
+	}
+}
+
+func TestReplaceWeekSequence(t *testing.T) {
+	st := openTest(t)
+	l := lesson("2026-12-07", "08:10", "Матан", 0)
+	st.ReplaceWeek([]model.Lesson{l}, "4", "882", "2026-12-07", "2026-12-13")
+	l.Room = "ауд. 100"
+	_, upd, _, err := st.ReplaceWeek([]model.Lesson{l}, "4", "882", "2026-12-07", "2026-12-13")
+	if err != nil || upd != 1 {
+		t.Fatalf("upd=%d err=%v, want 1", upd, err)
+	}
+	items, _, _ := st.Events(Filter{Group: "882"})
+	if items[0].Sequence != 1 {
+		t.Fatalf("sequence=%d, want 1", items[0].Sequence)
+	}
+}
+
+func TestEnsureSubscriptionIdempotent(t *testing.T) {
+	st := openTest(t)
+	s1, created, err := st.EnsureSubscription("4", "882", "447", "tok-1")
+	if err != nil || !created {
+		t.Fatalf("created=%v err=%v", created, err)
+	}
+	s2, created, err := st.EnsureSubscription("4", "882", "447", "tok-2")
+	if err != nil || created {
+		t.Fatalf("повторная регистрация должна вернуть существующую: created=%v err=%v", created, err)
+	}
+	if s2.Token != s1.Token || s2.ID != s1.ID {
+		t.Fatalf("токен изменился: %q → %q", s1.Token, s2.Token)
+	}
+	got, ok := st.SubscriptionByToken("tok-1")
+	if !ok || got.ID != s1.ID {
+		t.Fatal("SubscriptionByToken не нашёл")
+	}
+	if _, ok := st.SubscriptionByToken("nope"); ok {
+		t.Fatal("чужой токен найден")
+	}
+	if err := st.DeleteSubscription(s1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.SubscriptionByToken("tok-1"); ok {
+		t.Fatal("подписка не удалилась")
+	}
+}
+
+func TestMigrateOldSchemaBackfill(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "schedule.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := `
+	CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+	CREATE TABLE events (
+	  id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL UNIQUE,
+	  date TEXT NOT NULL, start_time TEXT NOT NULL, end_time TEXT NOT NULL,
+	  kind TEXT DEFAULT '', subject TEXT DEFAULT '', subgroup TEXT DEFAULT '',
+	  teacher TEXT DEFAULT '', room TEXT DEFAULT '', raw TEXT DEFAULT '',
+	  hash TEXT NOT NULL, sequence INTEGER NOT NULL DEFAULT 0,
+	  first_seen TEXT NOT NULL, last_seen TEXT NOT NULL, removed_at TEXT,
+	  is_active INTEGER NOT NULL DEFAULT 1
+	);
+	CREATE TABLE runs (
+	  id INTEGER PRIMARY KEY AUTOINCREMENT, started_at TEXT NOT NULL, finished_at TEXT,
+	  status TEXT NOT NULL, trigger TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '',
+	  weeks_ok INTEGER NOT NULL DEFAULT 0, weeks_failed INTEGER NOT NULL DEFAULT 0,
+	  added INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0
+	);`
+	if _, err := db.Exec(old); err != nil {
+		t.Fatal(err)
+	}
+	db.Exec(`INSERT INTO kv(key,value) VALUES('settings','{"faculty":"4","group":"882"}')`)
+	db.Exec(`INSERT INTO events(uid,date,start_time,end_time,hash,first_seen,last_seen)
+		VALUES('old-uid','2026-12-07','08:10','09:45','h','t','t')`)
+	db.Close()
+
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	items, total, err := st.Events(Filter{Faculty: "4", Group: "882", IncludeRemoved: true})
+	if err != nil || total != 1 {
+		t.Fatalf("backfill не сработал: total=%d err=%v", total, err)
+	}
+	if items[0].UID != "old-uid" {
+		t.Fatalf("потеряна старая строка: %+v", items[0])
+	}
+	// пре-бэкап создан
+	matches, err := filepath.Glob(filepath.Join(dir, "backups", "pre-migrate-*.db"))
+	if err != nil || len(matches) == 0 {
+		t.Fatalf("пре-бэкап не создан: %v %v", matches, err)
+	}
+}

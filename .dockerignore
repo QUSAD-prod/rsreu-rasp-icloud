@@ -1,0 +1,7 @@
+.git
+data
+**/node_modules
+frontend/dist
+backend/**/*_test.go
+.env
+*.md

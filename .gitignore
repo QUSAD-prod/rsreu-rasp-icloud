@@ -1,0 +1,7 @@
+.env
+data/
+node_modules/
+frontend/dist/
+backend/server
+chat-*.txt
+.DS_Store

@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(find backend frontend -type f -not -path '*/node_modules/*' -not -path '*/.venv/*' -not -path '*/__pycache__/*' -not -path '*/dist/*' | head -80; echo ---; wc -l \"chat-Скрипт расписания в Apple Calendar.txt\")"
+    ]
+  }
+}
