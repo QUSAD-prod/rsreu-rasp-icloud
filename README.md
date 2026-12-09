@@ -42,30 +42,42 @@ npm run dev   # http://localhost:5173, /api и /feed проксируются н
 
 ## Деплой на VPS (Docker Compose)
 
-Нужны: Docker с compose-плагином и внешняя сеть reverse-proxy (Traefik или nginx).
+Один контейнер, ничего доустанавливать не нужно. На VPS уже работает общий
+Caddy — стек `edge` из репозитория портфолио (`QUSAD.prod-development/deploy/edge`,
+сеть `edge`, домены `qusad-prod.com` и др.). Расписание подключается к той же
+сети и получает поддомен `schedule.qusad-prod.com` (блок уже добавлен в Caddyfile
+edge; пошаговая инструкция — в DEPLOY.md того репозитория, раздел 7).
+
+Нужна только A-запись `schedule.qusad-prod.com` на IP сервера.
 
 ```bash
-git clone <ваш-репозиторий> rsreu-schedule && cd rsreu-schedule
+git clone <ваш-репозиторий> /opt/rsreu-schedule && cd /opt/rsreu-schedule
 cp .env.example .env
-nano .env                      # см. таблицу ниже
-docker network create proxy    # если ещё не создана
+nano .env                      # ADMIN_PASSWORD обязательно; остальное уже под edge
 docker compose up -d --build
 docker compose logs -f schedule
+# если блок schedule добавляли в Caddyfile после запуска edge:
+cd /opt/edge && docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile
 ```
 
-Проверка: `curl http://127.0.0.1:8090/healthz` → `{"ok":true}`.
+Проверка: `curl http://127.0.0.1:8090/healthz` → `{"ok":true}`,
+снаружи `https://schedule.qusad-prod.com/join`.
+
+Если общего Caddy нет и ставить его не хочется — `BIND_ADDRESS=0.0.0.0`,
+`PUBLIC_BASE_URL=http://<IP>:8090`, `TRAEFIK_ENABLE=false` (без HTTPS).
+Сеть `edge` в этом случае создаётся вручную: `docker network create edge`.
 
 ### Ключевые переменные `.env`
 
 | Переменная | Назначение |
 |---|---|
 | `ADMIN_PASSWORD` | **обязательно** — пароль админ-панели |
-| `PUBLIC_BASE_URL` | публичный адрес с префиксом, напр. `https://example.com/schedule` |
-| `APP_BASE_PATH` | префикс пути (`/schedule`); приложение обслуживает его само |
-| `DOMAIN` | домен для Traefik-роутера |
-| `TRAEFIK_ENABLE` | `true` — включить Traefik-labels |
+| `PUBLIC_BASE_URL` | публичный адрес, напр. `https://schedule.qusad-prod.com` (с префиксом, если он есть) |
+| `APP_BASE_PATH` | префикс пути; `/` на поддомене, `/schedule` при деплое подпутём |
+| `DOMAIN` | домен (для Traefik-labels, если включены) |
+| `TRAEFIK_ENABLE` | `false` за Caddy; `true` — включить Traefik-labels |
 | `TRAEFIK_ENTRYPOINTS` / `TRAEFIK_CERTRESOLVER` | `websecure` / `letsencrypt` |
-| `PROXY_NETWORK` | внешняя docker-сеть прокси (по умолчанию `proxy`) |
+| `PROXY_NETWORK` | внешняя docker-сеть прокси (по умолчанию `edge` — стек Caddy портфолио) |
 | `BIND_ADDRESS` / `HOST_PORT` | loopback-публикация `127.0.0.1:8090` |
 | `FACULTY` / `GROUP` | группа админ-панели по умолчанию (id с сайта, напр. `4` / `882`) |
 | `FEED_TOKEN` | токен фида админ-группы; пусто → сгенерируется |
@@ -81,8 +93,9 @@ retention архива, число бэкапов) меняются в адми�
 ### Важно про префикс
 
 Приложение **само** обслуживает `APP_BASE_PATH` и инжектит `<base href>` в
-index.html — **stripPrefix-middleware на Traefik НЕ нужен**. Роутер:
-`Host(DOMAIN) && PathPrefix(/schedule)`, порт сервиса 8080.
+index.html — **stripPrefix на прокси НЕ нужен** (ни `handle_path` у Caddy,
+ни middleware у Traefik). На поддомене `APP_BASE_PATH=/`; при деплое подпутём
+приложение получает запросы с префиксом как есть. Порт сервиса 8080.
 
 ### Вариант с nginx вместо Traefik
 
@@ -99,7 +112,7 @@ location /schedule/ {
 
 ## Подписка для студентов
 
-1. Открыть `https://<домен>/schedule/join`.
+1. Открыть `https://schedule.qusad-prod.com/join` (или `https://<домен>/<префикс>/join`).
 2. Выбрать факультет и номер группы → «Получить календарь».
 3. «Добавить в Apple Calendar» (webcal) или скопировать `.ics`-ссылку.
 

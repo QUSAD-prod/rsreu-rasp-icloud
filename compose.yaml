@@ -18,8 +18,8 @@ services:
       DATA_DIR: "/data"
       STATIC_DIR: "/app/static"
       TZ: "${TZ:-Europe/Moscow}"
-      APP_BASE_PATH: "${APP_BASE_PATH:-/schedule}"
-      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://localhost:8090/schedule}"
+      APP_BASE_PATH: "${APP_BASE_PATH:-/}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://localhost:8090}"
       ADMIN_PASSWORD: "${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}"
       FEED_TOKEN: "${FEED_TOKEN:-}"
       FACULTY: "${FACULTY:-4}"
@@ -38,8 +38,8 @@ services:
 
     labels:
       traefik.enable: "${TRAEFIK_ENABLE:-false}"
-      traefik.docker.network: "${PROXY_NETWORK:-proxy}"
-      traefik.http.routers.rsreu.rule: "Host(`${DOMAIN:-localhost}`) && PathPrefix(`${APP_BASE_PATH:-/schedule}`)"
+      traefik.docker.network: "${PROXY_NETWORK:-edge}"
+      traefik.http.routers.rsreu.rule: "Host(`${DOMAIN:-localhost}`) && PathPrefix(`${APP_BASE_PATH:-/}`)"
       traefik.http.routers.rsreu.entrypoints: "${TRAEFIK_ENTRYPOINTS:-websecure}"
       traefik.http.routers.rsreu.tls: "true"
       traefik.http.routers.rsreu.tls.certresolver: "${TRAEFIK_CERTRESOLVER:-letsencrypt}"
@@ -69,4 +69,4 @@ services:
 networks:
   proxy:
     external: true
-    name: ${PROXY_NETWORK:-proxy}
+    name: ${PROXY_NETWORK:-edge}
