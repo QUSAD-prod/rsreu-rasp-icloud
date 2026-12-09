@@ -30,5 +30,12 @@ export const fmtDT = (iso) => iso
 export const fmtDate = (d) => new Date(d + 'T00:00:00').toLocaleDateString('ru-RU',
   { day: '2-digit', month: 'short', weekday: 'short' })
 
-// реальный номер группы + внутренний id источника
-export const fmtGroup = (e) => e.label ? `${e.label} (id: ${e.group})` : `(id: ${e.group})`
+// реальный номер группы + внутренний id источника; объединённая пара — перечисление
+export const fmtGroup = (e) => {
+  if (e.groups?.length) {
+    const labels = e.groups.map((g) => g.label).filter(Boolean)
+    const ids = e.groups.map((g) => g.group)
+    return labels.length ? `${labels.join(', ')} (id: ${ids.join(', ')})` : `(id: ${ids.join(', ')})`
+  }
+  return e.label ? `${e.label} (id: ${e.group})` : `(id: ${e.group})`
+}

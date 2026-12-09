@@ -328,3 +328,121 @@ func TestBackfillCoverageFromEvents(t *testing.T) {
 		t.Fatalf("дубли при повторной миграции: %d", total)
 	}
 }
+
+func mergeLesson(teacher, room, subgroup string) model.Lesson {
+	return model.Lesson{Date: "2026-12-07", Start: "08:10", End: "09:40", Kind: "Лек",
+		Subject: "Матанализ", Subgroup: subgroup, Teacher: teacher, Room: room, Slot: 0}
+}
+
+// одинаковые пары разных групп объединяются в одну со списком групп.
+func TestEventsMergesIdenticalLessonsAcrossGroups(t *testing.T) {
+	st := openTest(t)
+	d := "2026-12-07"
+	for _, g := range []string{"882", "883"} {
+		if _, _, _, err := st.ReplaceWeek([]model.Lesson{mergeLesson("Иванов", "ауд. 115", "")}, "4", g, d, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// другой препод → отдельная пара
+	if _, _, _, err := st.ReplaceWeek([]model.Lesson{mergeLesson("Петров", "ауд. 115", "")}, "4", "884", d, d); err != nil {
+		t.Fatal(err)
+	}
+	items, total, err := st.Events(Filter{From: d, To: d})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 || len(items) != 2 {
+		t.Fatalf("объединение: total=%d items=%d, хочу 2/2", total, len(items))
+	}
+	var merged *model.Event
+	for i := range items {
+		if len(items[i].Groups) == 2 {
+			merged = &items[i]
+		}
+	}
+	if merged == nil {
+		t.Fatalf("нет объединённой пары из 2 групп: %+v", items)
+	}
+	seen := map[string]bool{}
+	for _, g := range merged.Groups {
+		seen[g.Group] = true
+		if g.Faculty != "4" {
+			t.Fatalf("факультет группы потерян: %+v", g)
+		}
+	}
+	if !seen["882"] || !seen["883"] {
+		t.Fatalf("состав групп неверный: %+v", merged.Groups)
+	}
+	if merged.Subject != "Матанализ" || merged.Teacher != "Иванов" {
+		t.Fatalf("поля объединённой пары: %+v", merged)
+	}
+	// конкретная группа → без объединения
+	one, totalOne, err := st.Events(Filter{From: d, To: d, Group: "882"})
+	if err != nil || totalOne != 1 || len(one) != 1 || len(one[0].Groups) != 0 || one[0].Group != "882" {
+		t.Fatalf("фильтр по группе: total=%d items=%+v err=%v", totalOne, one, err)
+	}
+}
+
+// разные подгруппы не объединяются.
+func TestEventsDoesNotMergeDifferentSubgroups(t *testing.T) {
+	st := openTest(t)
+	d := "2026-12-07"
+	st.ReplaceWeek([]model.Lesson{mergeLesson("Иванов", "ауд. 115", "1")}, "4", "882", d, d)
+	st.ReplaceWeek([]model.Lesson{mergeLesson("Иванов", "ауд. 115", "2")}, "4", "883", d, d)
+	_, total, err := st.Events(Filter{From: d, To: d})
+	if err != nil || total != 2 {
+		t.Fatalf("разные подгруппы слились: total=%d err=%v", total, err)
+	}
+}
+
+// снятая и активная одинаковые пары не смешиваются.
+func TestEventsMergedKeepsActiveRemovedApart(t *testing.T) {
+	st := openTest(t)
+	d := "2026-12-07"
+	st.ReplaceWeek([]model.Lesson{mergeLesson("Иванов", "ауд. 115", "")}, "4", "882", d, d)
+	st.ReplaceWeek([]model.Lesson{mergeLesson("Иванов", "ауд. 115", "")}, "4", "883", d, d)
+	st.ReplaceWeek(nil, "4", "883", d, d) // снимаем пару 883
+
+	active, totalActive, err := st.Events(Filter{From: d, To: d})
+	if err != nil || totalActive != 1 || active[0].Group != "882" || len(active[0].Groups) != 0 {
+		t.Fatalf("активные: total=%d items=%+v err=%v", totalActive, active, err)
+	}
+	all, totalAll, err := st.Events(Filter{From: d, To: d, IncludeRemoved: true})
+	if err != nil || totalAll != 2 {
+		t.Fatalf("со снятыми: total=%d err=%v", totalAll, err)
+	}
+	for _, e := range all {
+		if len(e.Groups) != 0 {
+			t.Fatalf("активная и снятая слились: %+v", e)
+		}
+	}
+}
+
+// календарь месяца считает объединённые пары.
+func TestCalendarMergedCounts(t *testing.T) {
+	st := openTest(t)
+	d := "2026-12-07"
+	ivanov := mergeLesson("Иванов", "ауд. 115", "")
+	petrov := mergeLesson("Петров", "ауд. 117", "")
+	petrov.Slot = 1 // другой слот, иначе UID пары 882 совпадёт с Ивановым
+	// у 882 две пары в неделе — передаём вместе (ReplaceWeek заменяет неделю целиком)
+	st.ReplaceWeek([]model.Lesson{ivanov, petrov}, "4", "882", d, d)
+	st.ReplaceWeek([]model.Lesson{ivanov}, "4", "883", d, d)
+	st.ReplaceWeek([]model.Lesson{ivanov}, "4", "884", d, d)
+	days, total, err := st.Calendar(Filter{From: d, To: d}, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 || len(days) != 1 || days[0].Total != 2 {
+		t.Fatalf("календарь: total=%d days=%+v", total, days)
+	}
+	found := false
+	for _, e := range days[0].Items {
+		if len(e.Groups) == 3 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("sample без объединённой пары из 3 групп: %+v", days[0].Items)
+	}
+}

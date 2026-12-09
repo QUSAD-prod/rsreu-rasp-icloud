@@ -100,8 +100,38 @@ func parseFilter(r *http.Request) store.Filter {
 func (s *Server) enrichLabels(items []model.Event) {
 	labels := s.st.GroupLabels()
 	for i := range items {
+		if len(items[i].Groups) > 0 {
+			for j := range items[i].Groups {
+				g := &items[i].Groups[j]
+				g.Label = labels[g.Faculty+"|"+g.Group]
+			}
+			continue
+		}
 		items[i].Label = labels[items[i].Faculty+"|"+items[i].Group]
 	}
+}
+
+// groupColumn — колонка «Группа» для CSV: одиночная «447 (id: 882)» или
+// объединённая «447, 448 (id: 882, 883)».
+func groupColumn(e model.Event) string {
+	if len(e.Groups) > 0 {
+		labels := make([]string, 0, len(e.Groups))
+		ids := make([]string, 0, len(e.Groups))
+		for _, g := range e.Groups {
+			if g.Label != "" {
+				labels = append(labels, g.Label)
+			}
+			ids = append(ids, g.Group)
+		}
+		if len(labels) > 0 {
+			return strings.Join(labels, ", ") + " (id: " + strings.Join(ids, ", ") + ")"
+		}
+		return "(id: " + strings.Join(ids, ", ") + ")"
+	}
+	if e.Label != "" {
+		return e.Label + " (id: " + e.Group + ")"
+	}
+	return "(id: " + e.Group + ")"
 }
 
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
@@ -162,11 +192,7 @@ func (s *Server) exportCSV(w http.ResponseWriter, r *http.Request) {
 			if !e.Active {
 				active = "нет"
 			}
-			group := e.Label + " (id: " + e.Group + ")"
-			if e.Label == "" {
-				group = "(id: " + e.Group + ")"
-			}
-			cw.Write([]string{e.Date, e.Start, e.End, e.Kind, e.Subject, e.Subgroup, e.Teacher, e.Room, group, active, e.RemovedAt})
+			cw.Write([]string{e.Date, e.Start, e.End, e.Kind, e.Subject, e.Subgroup, e.Teacher, e.Room, groupColumn(e), active, e.RemovedAt})
 		}
 		cw.Flush()
 		if len(items) < f.Limit {

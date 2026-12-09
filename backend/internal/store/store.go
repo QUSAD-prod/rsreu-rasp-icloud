@@ -556,6 +556,46 @@ func scanEvent(sc interface{ Scan(...any) error }) (model.Event, error) {
 	return e, err
 }
 
+// объединение одинаковых пар разных групп: ключ — всё, кроме факультета/группы.
+const (
+	mergedGroup  = `GROUP BY date, start_time, end_time, kind, subject, subgroup, teacher, room, is_active`
+	mergedSelect = `MIN(id) AS id, '' AS uid, date, start_time, end_time, kind, subject, subgroup, teacher, room,
+		MIN(raw) AS raw, MAX(sequence) AS sequence, MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen,
+		MAX(COALESCE(removed_at,'')) AS removed_at, is_active,
+		GROUP_CONCAT(DISTINCT faculty || '|' || group_id) AS grps`
+	mergedCols = `id,uid,date,start_time,end_time,kind,subject,subgroup,teacher,room,raw,sequence,first_seen,last_seen,removed_at,is_active,grps`
+)
+
+func scanMergedEvent(sc interface{ Scan(...any) error }) (model.Event, error) {
+	var e model.Event
+	var act int
+	var grps string
+	err := sc.Scan(&e.ID, &e.UID, &e.Date, &e.Start, &e.End, &e.Kind, &e.Subject, &e.Subgroup,
+		&e.Teacher, &e.Room, &e.Raw, &e.Sequence, &e.FirstSeen, &e.LastSeen, &e.RemovedAt, &act, &grps)
+	e.Active = act == 1
+	if err != nil {
+		return e, err
+	}
+	for _, fg := range strings.Split(grps, ",") {
+		if fg == "" {
+			continue
+		}
+		var g model.EventGroup
+		if p := strings.SplitN(fg, "|", 2); len(p) == 2 {
+			g.Faculty, g.Group = p[0], p[1]
+		} else {
+			g.Group = p[0]
+		}
+		e.Groups = append(e.Groups, g)
+	}
+	// одиночная группа — обычные поля, Groups только для реально объединённых пар
+	if len(e.Groups) == 1 {
+		e.Faculty, e.Group = e.Groups[0].Faculty, e.Groups[0].Group
+		e.Groups = nil
+	}
+	return e, nil
+}
+
 type Filter struct {
 	From, To, Q, Kind string
 	Faculty, Group    string
@@ -594,12 +634,15 @@ func (f Filter) where() (string, []any) {
 
 func (s *Store) Events(f Filter) ([]model.Event, int, error) {
 	where, args := f.where()
+	if f.Limit <= 0 || f.Limit > 500 {
+		f.Limit = 100
+	}
+	if f.Group == "" {
+		return s.eventsMerged(where, args, f.Limit, f.Offset)
+	}
 	var total int
 	if err := s.db.QueryRow("SELECT COUNT(*) FROM events WHERE "+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
-	}
-	if f.Limit <= 0 || f.Limit > 500 {
-		f.Limit = 100
 	}
 	q := fmt.Sprintf("SELECT %s FROM events WHERE %s ORDER BY date DESC, start_time DESC, id LIMIT ? OFFSET ?", cols, where)
 	rows, err := s.db.Query(q, append(args, f.Limit, f.Offset)...)
@@ -610,6 +653,31 @@ func (s *Store) Events(f Filter) ([]model.Event, int, error) {
 	out := []model.Event{}
 	for rows.Next() {
 		e, err := scanEvent(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, e)
+	}
+	return out, total, rows.Err()
+}
+
+// eventsMerged — обзор «все группы»: одинаковые пары разных групп схлопываются
+// в одну со списком групп; total и пагинация считаются по объединённым парам.
+func (s *Store) eventsMerged(where string, args []any, limit, offset int) ([]model.Event, int, error) {
+	var total int
+	if err := s.db.QueryRow("SELECT COUNT(*) FROM (SELECT 1 FROM events WHERE "+where+" "+mergedGroup+")", args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	q := "SELECT " + mergedSelect + " FROM events WHERE " + where + " " + mergedGroup +
+		" ORDER BY date DESC, start_time DESC, id LIMIT ? OFFSET ?"
+	rows, err := s.db.Query(q, append(args, limit, offset)...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := []model.Event{}
+	for rows.Next() {
+		e, err := scanMergedEvent(rows)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -685,6 +753,9 @@ type CalendarDay struct {
 // (window function), чтобы сетка месяца не тянула весь архив.
 func (s *Store) Calendar(f Filter, sample int) ([]CalendarDay, int, error) {
 	where, args := f.where()
+	if f.Group == "" {
+		return s.calendarMerged(where, args, sample)
+	}
 	var total int
 	if err := s.db.QueryRow("SELECT COUNT(*) FROM events WHERE "+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
@@ -722,6 +793,61 @@ func (s *Store) Calendar(f Filter, sample int) ([]CalendarDay, int, error) {
 	defer rows.Close()
 	for rows.Next() {
 		e, err := scanEvent(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		if d, ok := days[e.Date]; ok {
+			d.Items = append(d.Items, e)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	out := make([]CalendarDay, 0, len(order))
+	for _, date := range order {
+		out = append(out, *days[date])
+	}
+	return out, total, nil
+}
+
+// calendarMerged — сетка месяца в обзоре «все группы»: счётчик дня и sample
+// считаются по объединённым парам, а не по строкам каждой группы.
+func (s *Store) calendarMerged(where string, args []any, sample int) ([]CalendarDay, int, error) {
+	if sample <= 0 {
+		sample = 4
+	}
+	cte := "WITH m AS (SELECT " + mergedSelect + " FROM events WHERE " + where + " " + mergedGroup + ")"
+	var total int
+	if err := s.db.QueryRow(cte+" SELECT COUNT(*) FROM m", args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	days := map[string]*CalendarDay{}
+	order := []string{}
+	rows, err := s.db.Query(cte+" SELECT date, COUNT(*) FROM m GROUP BY date ORDER BY date", args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	for rows.Next() {
+		var d CalendarDay
+		if err := rows.Scan(&d.Date, &d.Total); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		days[d.Date] = &d
+		order = append(order, d.Date)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	q := cte + " SELECT " + mergedCols + " FROM (SELECT m.*, ROW_NUMBER() OVER (PARTITION BY date ORDER BY start_time, id) AS rn FROM m) WHERE rn <= ? ORDER BY date, start_time, id"
+	rows, err = s.db.Query(q, append(args, sample)...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		e, err := scanMergedEvent(rows)
 		if err != nil {
 			return nil, 0, err
 		}

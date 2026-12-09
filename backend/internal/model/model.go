@@ -131,6 +131,17 @@ type Event struct {
 	LastSeen  string `json:"last_seen"`
 	RemovedAt string `json:"removed_at,omitempty"`
 	Active    bool   `json:"active"`
+
+	// Groups — объединённая пара: одинаковые дата/время/предмет/препод/аудитория
+	// у нескольких групп. Заполнено только в обзоре «все группы»; одиночные
+	// события используют Faculty/Group/Label выше.
+	Groups []EventGroup `json:"groups,omitempty"`
+}
+
+type EventGroup struct {
+	Faculty string `json:"faculty"`
+	Group   string `json:"group"`
+	Label   string `json:"label,omitempty"`
 }
 
 type Run struct {
