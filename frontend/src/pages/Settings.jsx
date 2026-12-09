@@ -31,14 +31,14 @@ export default function Settings() {
 
       <div className="grid gap-5 xl:grid-cols-2">
         <Card delay={.04}>
-          <Title sub="Единый проход по всем факультетам и группам; подписки обновляются из общего бэкапа">Зеркало источника</Title>
+          <Title sub="Единый проход по всем факультетам и группам; подписки обновляются из общей БД">Зеркало источника</Title>
           <div className="mb-4"><Toggle checked={s.mirror_enabled} onChange={(v) => set('mirror_enabled', v)} label="ночной проход включён" /></div>
           <div className="grid gap-4 sm:grid-cols-2">
-            <Field label="Старт прохода" hint="бэкап пуст или отстал → полный проход, иначе только новые недели">
+            <Field label="Старт прохода" hint="БД пуста или отстала → полный проход, иначе только новые недели">
               <Input type="time" value={s.mirror_start} onChange={(e) => set('mirror_start', e.target.value)} />
             </Field>
-            <Field label="Параллельных потоков" hint="4–8; при сбое все потоки ждут 5 с и повторяют">
-              <Input type="number" min="4" max="8" value={s.mirror_workers} onChange={(e) => set('mirror_workers', +e.target.value)} />
+            <Field label="Параллельных потоков" hint="1–25; при сбое все потоки ждут 5 с и повторяют">
+              <Input type="number" min="1" max="25" value={s.mirror_workers} onChange={(e) => set('mirror_workers', +e.target.value)} />
             </Field>
             <Field label="Пауза между запросами, мс" hint="на каждый поток, вежливость к серверу вуза, 100–10000">
               <Input type="number" min="100" max="10000" value={s.mirror_delay_ms} onChange={(e) => set('mirror_delay_ms', +e.target.value)} />
@@ -46,12 +46,13 @@ export default function Settings() {
           </div>
           <p className="mt-3 text-xs text-slate-500">
             Недели не фиксированы: для каждой группы сервер сам обнаруживает доступные даты на сайте.
-            Прошлые недели, уже сохранённые в бэкапе, не переспрашиваются. Прогресс и история — на «Обзоре».
+            В авто-режиме прошлые недели, уже сохранённые в БД, не переспрашиваются; кнопки ручного
+            прохода на «Обзоре» позволяют запросить всё заново или только выбранный период.
           </p>
         </Card>
 
         <Card delay={.07}>
-          <Title sub="Окно календарей подписок, сеть, архив, бэкапы">Тонкая настройка</Title>
+          <Title sub="Окно календарей подписок, сеть, архив">Тонкая настройка</Title>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Дней назад в календаре"><Input type="number" min="0" max="365" value={s.window_back} onChange={(e) => set('window_back', +e.target.value)} /></Field>
             <Field label="Дней вперёд в календаре"><Input type="number" min="1" max="365" value={s.window_forward} onChange={(e) => set('window_forward', +e.target.value)} /></Field>
@@ -59,7 +60,6 @@ export default function Settings() {
             <Field label="Повторов при сбое запроса" hint="после каждого — пауза 5 с для всех потоков"><Input type="number" min="0" max="6" value={s.retries} onChange={(e) => set('retries', +e.target.value)} /></Field>
             <Field label="Напоминание, мин" hint="0 = без VALARM"><Input type="number" min="0" max="240" value={s.alarm_minutes} onChange={(e) => set('alarm_minutes', +e.target.value)} /></Field>
             <Field label="Хранить архив, дней" hint="0 = навсегда (включая зеркало)"><Input type="number" min="0" value={s.archive_retention_days} onChange={(e) => set('archive_retention_days', +e.target.value)} /></Field>
-            <Field label="Бэкапов хранить" hint="ежедневный бэкап БД в 03:30, 1–90"><Input type="number" min="1" max="90" value={s.backup_keep} onChange={(e) => set('backup_keep', +e.target.value)} /></Field>
           </div>
         </Card>
       </div>

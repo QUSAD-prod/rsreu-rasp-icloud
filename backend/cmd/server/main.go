@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -28,9 +27,6 @@ func main() {
 		switch os.Args[1] {
 		case "healthcheck":
 			os.Exit(healthcheck())
-		case "backup":
-			backup()
-			return
 		case "sync":
 			runOnce()
 			return
@@ -96,21 +92,6 @@ func healthcheck() int {
 	return 0
 }
 
-func backup() {
-	env := config.Load()
-	st, err := store.Open(env.DataDir)
-	must(err)
-	defer st.Close()
-	dir := filepath.Join(env.DataDir, "backups")
-	must(os.MkdirAll(dir, 0o755))
-	dst := filepath.Join(dir, "schedule-"+time.Now().Format("20060102-150405")+".db")
-	if len(os.Args) > 2 {
-		dst = os.Args[2]
-	}
-	must(st.Backup(dst))
-	fmt.Println("бэкап:", dst)
-}
-
 func runOnce() {
 	env := config.Load()
 	st, err := store.Open(env.DataDir)
@@ -132,7 +113,7 @@ func mirrorCLI() {
 	if len(os.Args) > 2 {
 		faculties = os.Args[2:]
 	}
-	syncer.New(env, st, cat).MirrorPass("cli", faculties)
+	syncer.New(env, st, cat).MirrorPass("cli", faculties, syncer.MirrorOpts{})
 }
 
 func must(err error) {

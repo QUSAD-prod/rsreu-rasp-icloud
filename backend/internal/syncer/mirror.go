@@ -20,7 +20,9 @@ type MirrorState struct {
 	Running      bool   `json:"running"`
 	Interrupted  bool   `json:"interrupted,omitempty"`
 	Trigger      string `json:"trigger"`
-	Mode         string `json:"mode,omitempty"` // full | incremental
+	Mode         string `json:"mode,omitempty"` // full | incremental | current | range
+	From         string `json:"from,omitempty"`
+	To           string `json:"to,omitempty"`
 	Workers      int    `json:"workers,omitempty"`
 	StartedAt    string `json:"started_at"`
 	FinishedAt   string `json:"finished_at,omitempty"`
@@ -54,41 +56,73 @@ func (s *Service) saveMirror(st MirrorState) {
 	}
 }
 
-func (s *Service) TriggerMirror() error {
+// MirrorOpts — режим ручного прохода. Пустой Mode → авто: full/incremental
+// по покрытию БД. full — все недели заново; current — только текущая и
+// будущие; range — недели, пересекающие период From..To.
+type MirrorOpts struct {
+	Mode string
+	From string
+	To   string
+}
+
+func (s *Service) TriggerMirror(opts MirrorOpts) error {
 	if s.mirrorRunning.Load() {
 		return ErrBusy
 	}
-	go s.MirrorPass("manual", nil)
+	go s.MirrorPass("manual", nil, opts)
 	return nil
 }
 
-// mirrorMode решает, нужен ли полный проход. Бэкап пуст или отстал (нет даже
+// mirrorMode решает, нужен ли полный проход. БД пуста или отстала (нет даже
 // текущей недели, а недавнего успешного прохода не было) → full. Иначе
 // incremental: текущая+будущие недели и непокрытые прошлые (догоняем пробелы).
 func (s *Service) mirrorMode(now time.Time) (bool, string) {
 	total, newest := s.st.CoverageSummary()
 	if total == 0 {
-		return true, "бэкап пуст"
+		return true, "БД пуста"
 	}
 	curMonday := rsreu.MondayOf(now).Format(model.DateFormat)
 	if newest >= curMonday {
-		return false, "бэкап свежий"
+		return false, "БД свежая"
 	}
 	// текущей недели нет: либо источник её не предлагает (каникулы), либо
-	// бэкап отстал. Недавний успешный проход → доверяем бэкапу.
+	// БД отстала. Недавний успешный проход → доверяем БД.
 	if raw, ok := s.st.KVGet("mirror:last_ok"); ok {
 		if t, err := time.Parse(time.RFC3339, raw); err == nil && now.Sub(t) <= 36*time.Hour {
 			return false, "источник не предлагает текущую неделю"
 		}
 	}
-	return true, "бэкап отстал"
+	return true, "БД отстала"
 }
 
-// MirrorPass — проход зеркала в 4–8 параллельных воркеров. faculties=nil → все
-// факультеты каталога. Режим (full/incremental) выбирается по покрытию бэкапа.
+// mirrorScope — какие недели группы переспрашиваем в этом проходе.
+type mirrorScope struct {
+	mode     string // full | incremental | current | range
+	from, to string
+}
+
+func (sc mirrorScope) want(w, curMonday string, covered map[string]bool, loc *time.Location) bool {
+	switch sc.mode {
+	case "full":
+		return true
+	case "current":
+		return w >= curMonday
+	case "range":
+		ws, err := time.ParseInLocation(model.DateFormat, w, loc)
+		if err != nil {
+			return false
+		}
+		return w <= sc.to && ws.AddDate(0, 0, 6).Format(model.DateFormat) >= sc.from
+	default: // incremental: текущая+будущие всегда, прошлые — только пробелы
+		return w >= curMonday || !covered[w]
+	}
+}
+
+// MirrorPass — проход зеркала пулом воркеров (1–25). faculties=nil → все
+// факультеты каталога. opts.Mode пуст → авто по покрытию БД.
 // Пауза MirrorDelayMS между запросами каждого воркера; при сбое запроса все
 // воркеры останавливаются на 5 секунд и запрос повторяется.
-func (s *Service) MirrorPass(trigger string, faculties []string) {
+func (s *Service) MirrorPass(trigger string, faculties []string, opts MirrorOpts) {
 	if !s.mirrorRunning.CompareAndSwap(false, true) {
 		log.Println("зеркало: проход уже идёт, пропускаю")
 		return
@@ -97,19 +131,25 @@ func (s *Service) MirrorPass(trigger string, faculties []string) {
 
 	cfg := s.st.Settings()
 	now := time.Now().In(s.env.Loc)
-	full, reason := s.mirrorMode(now)
-	mode := "incremental"
-	if full {
-		mode = "full"
+	scope := mirrorScope{mode: opts.Mode, from: opts.From, to: opts.To}
+	reason := "ручной режим"
+	if scope.mode == "" {
+		full, r := s.mirrorMode(now)
+		reason = r
+		scope.mode = "incremental"
+		if full {
+			scope.mode = "full"
+		}
 	}
 	workers := cfg.MirrorWorkers
 	if workers < 1 {
 		workers = 6
 	}
-	st := MirrorState{Running: true, Trigger: trigger, Mode: mode, Workers: workers,
+	st := MirrorState{Running: true, Trigger: trigger, Mode: scope.mode,
+		From: opts.From, To: opts.To, Workers: workers,
 		StartedAt: now.Format(time.RFC3339)}
 	s.saveMirror(st)
-	log.Printf("зеркало[%s]: режим %s (%s), воркеров %d", trigger, mode, reason, workers)
+	log.Printf("зеркало[%s]: режим %s (%s), воркеров %d", trigger, scope.mode, reason, workers)
 	defer func() {
 		st.Running = false
 		st.Current = ""
@@ -214,7 +254,7 @@ func (s *Service) MirrorPass(trigger string, faculties []string) {
 				s.saveMirror(st)
 				mu.Unlock()
 
-				a, u, d, wok, wfail, ok := s.mirrorGroup(ctx, client, g.faculty, g.id, delay, full)
+				a, u, d, wok, wfail, ok := s.mirrorGroup(ctx, client, g.faculty, g.id, delay, scope)
 
 				mu.Lock()
 				delete(current, w)
@@ -240,7 +280,7 @@ func (s *Service) MirrorPass(trigger string, faculties []string) {
 	}
 	wg.Wait()
 
-	// фиды подписок пересобираем из обновлённого бэкапа
+	// фиды подписок пересобираем из обновлённой БД
 	if subs, err := s.st.Subscriptions(); err == nil {
 		for _, sub := range subs {
 			if err := s.rebuildICS(cfg, sub); err != nil {
@@ -251,9 +291,9 @@ func (s *Service) MirrorPass(trigger string, faculties []string) {
 }
 
 // mirrorGroup: страница группы → обнаруженные недели → коммит каждой недели.
-// full=false: прошлые недели, уже покрытые бэкапом, не переспрашиваем.
+// scope решает, какие недели переспрашивать.
 // Сбой страницы группы → группу не трогаем; сбой отдельной недели → остальные коммитим.
-func (s *Service) mirrorGroup(ctx context.Context, client *rsreu.Client, faculty, group string, delay time.Duration, full bool) (added, updated, removed, weeksOK, weeksFailed int, ok bool) {
+func (s *Service) mirrorGroup(ctx context.Context, client *rsreu.Client, faculty, group string, delay time.Duration, scope mirrorScope) (added, updated, removed, weeksOK, weeksFailed int, ok bool) {
 	m := s.groupLock(faculty, group)
 	m.Lock()
 	defer m.Unlock()
@@ -280,7 +320,7 @@ func (s *Service) mirrorGroup(ctx context.Context, client *rsreu.Client, faculty
 	}
 	curMonday := rsreu.MondayOf(time.Now().In(s.env.Loc)).Format(model.DateFormat)
 	var covered map[string]bool
-	if !full {
+	if scope.mode == "incremental" {
 		covered = s.st.CoveredWeeks(faculty, group)
 	}
 
@@ -294,6 +334,9 @@ func (s *Service) mirrorGroup(ctx context.Context, client *rsreu.Client, faculty
 		if err != nil {
 			continue
 		}
+		if !scope.want(w, curMonday, covered, s.env.Loc) {
+			continue
+		}
 		if w == curMonday {
 			// первая страница уже содержит текущую неделю — не ходим повторно
 			wk, perr := rsreu.ParseWeek(page, ws, s.env.Loc)
@@ -302,9 +345,6 @@ func (s *Service) mirrorGroup(ctx context.Context, client *rsreu.Client, faculty
 			}
 			results = append(results, result{wk, perr})
 			continue
-		}
-		if !full && w < curMonday && covered[w] {
-			continue // прошлая неделя уже в бэкапе — она неизменна
 		}
 		wk, ferr := fetchRetry(ctx, s, func() (rsreu.Week, error) {
 			pace()

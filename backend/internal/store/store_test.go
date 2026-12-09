@@ -196,11 +196,6 @@ func TestMigrateOldSchemaBackfill(t *testing.T) {
 	if items[0].UID != "old-uid" {
 		t.Fatalf("потеряна старая строка: %+v", items[0])
 	}
-	// пре-бэкап создан
-	matches, err := filepath.Glob(filepath.Join(dir, "backups", "pre-migrate-*.db"))
-	if err != nil || len(matches) == 0 {
-		t.Fatalf("пре-бэкап не создан: %v %v", matches, err)
-	}
 }
 
 func TestReplaceWeekRecordsCoverage(t *testing.T) {
@@ -252,7 +247,7 @@ func TestInitSettingsOldFormatMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := st.Settings()
-	if cfg.WindowBack != 14 || cfg.WindowForward != 21 || cfg.BackupKeep != 5 ||
+	if cfg.WindowBack != 14 || cfg.WindowForward != 21 ||
 		cfg.RequestTimeoutSec != 30 || cfg.Retries != 2 || cfg.AlarmMinutes != 10 {
 		t.Fatalf("старые значения потеряны: %+v", cfg)
 	}

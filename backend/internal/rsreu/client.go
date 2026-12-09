@@ -41,8 +41,8 @@ func New(baseURL, ua string, timeout time.Duration, retries int) *Client {
 			Timeout: timeout,
 			// дефолтных 2 idle-соединений на хост не хватает параллельным воркерам
 			Transport: &http.Transport{
-				MaxIdleConns:        32,
-				MaxIdleConnsPerHost: 16,
+				MaxIdleConns:        64,
+				MaxIdleConnsPerHost: 32,
 				IdleConnTimeout:     90 * time.Second,
 			},
 		}}

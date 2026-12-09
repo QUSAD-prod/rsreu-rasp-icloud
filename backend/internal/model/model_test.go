@@ -7,7 +7,7 @@ func TestNormalizeDefaults(t *testing.T) {
 	if err := s.Normalize(); err != nil {
 		t.Fatal(err)
 	}
-	if s.BackupKeep != 3 || s.WindowBack != 30 || s.WindowForward != 30 {
+	if s.WindowBack != 30 || s.WindowForward != 30 {
 		t.Fatalf("дефолты поехали: %+v", s)
 	}
 	if !s.MirrorEnabled || s.MirrorStart != "01:00" || s.MirrorDelayMS != 400 {
@@ -15,18 +15,8 @@ func TestNormalizeDefaults(t *testing.T) {
 	}
 }
 
-func TestNormalizeBackupKeepClamp(t *testing.T) {
+func TestNormalizeMirrorDelayDefault(t *testing.T) {
 	s := DefaultSettings()
-	s.BackupKeep = 1000
-	s.Normalize()
-	if s.BackupKeep != 90 {
-		t.Fatalf("backup_keep=%d, want 90", s.BackupKeep)
-	}
-	s.BackupKeep = 0
-	s.Normalize()
-	if s.BackupKeep != 3 {
-		t.Fatalf("backup_keep=0 должен стать 3, got %d", s.BackupKeep)
-	}
 	s.MirrorDelayMS = 0
 	s.Normalize()
 	if s.MirrorDelayMS != 400 {
@@ -53,15 +43,20 @@ func TestNormalizeMirrorWorkersClamp(t *testing.T) {
 	if s.MirrorWorkers != 6 {
 		t.Fatalf("mirror_workers=0 должен стать 6, got %d", s.MirrorWorkers)
 	}
-	s.MirrorWorkers = 2
+	s.MirrorWorkers = 1
 	s.Normalize()
-	if s.MirrorWorkers != 4 {
-		t.Fatalf("mirror_workers=2 должен стать 4, got %d", s.MirrorWorkers)
+	if s.MirrorWorkers != 1 {
+		t.Fatalf("mirror_workers=1 должен остаться 1, got %d", s.MirrorWorkers)
+	}
+	s.MirrorWorkers = 25
+	s.Normalize()
+	if s.MirrorWorkers != 25 {
+		t.Fatalf("mirror_workers=25 должен остаться 25, got %d", s.MirrorWorkers)
 	}
 	s.MirrorWorkers = 64
 	s.Normalize()
-	if s.MirrorWorkers != 8 {
-		t.Fatalf("mirror_workers=64 должен стать 8, got %d", s.MirrorWorkers)
+	if s.MirrorWorkers != 25 {
+		t.Fatalf("mirror_workers=64 должен стать 25, got %d", s.MirrorWorkers)
 	}
 }
 

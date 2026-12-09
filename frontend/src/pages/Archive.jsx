@@ -46,7 +46,11 @@ export default function Archive() {
     removed: f.removed ? '1' : '',
   }), [range, f])
 
+  // данные не запрашиваются, пока не выбраны факультет и группа
+  const ready = Boolean(f.faculty && f.group)
+
   const load = useCallback(async () => {
+    if (!ready) { setDays({}); setTotal(0); return }
     setBusy(true)
     try {
       const d = await api('/api/calendar?' + new URLSearchParams(params()))
@@ -54,7 +58,7 @@ export default function Archive() {
       for (const day of d.days || []) map[day.date] = day
       setDays(map); setTotal(d.total)
     } catch (e) { toast(e.message, 'bad') } finally { setBusy(false) }
-  }, [params])
+  }, [params, ready])
 
   useEffect(() => { const t = setTimeout(load, 250); return () => clearTimeout(t) }, [load])
 
@@ -92,24 +96,30 @@ export default function Archive() {
           <div>
             <h1 className="text-2xl font-semibold tracking-tight text-white">Архив расписания</h1>
             <p className="mt-1 text-sm text-slate-400">
-              {total} записей в диапазоне — зеркало всех факультетов и групп, хранится навсегда
+              {ready
+                ? `${total} записей в диапазоне — единая БД, хранится навсегда`
+                : 'Выберите факультет и группу — календарь загружается только после выбора'}
             </p>
           </div>
-          <a className="btn-ghost" href={exportUrl({ q: f.q, kind: f.kind, faculty: f.faculty, group: f.group, removed: f.removed ? '1' : '' })}>
-            <Icon name="download" /> CSV по фильтру
-          </a>
+          {ready ? (
+            <a className="btn-ghost" href={exportUrl({ q: f.q, kind: f.kind, faculty: f.faculty, group: f.group, removed: f.removed ? '1' : '' })}>
+              <Icon name="download" /> CSV по фильтру
+            </a>
+          ) : (
+            <span className="btn-ghost cursor-not-allowed opacity-40"><Icon name="download" /> CSV по фильтру</span>
+          )}
         </div>
 
         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
           <Field label="Факультет">
             <Select value={f.faculty} onChange={(e) => pickFaculty(e.target.value)}>
-              <option value="">все</option>
+              <option value="">— выберите —</option>
               {faculties.map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
             </Select>
           </Field>
           <Field label="Группа">
             <Select value={f.group} disabled={!f.faculty} onChange={(e) => set('group')(e.target.value)}>
-              <option value="">{f.faculty ? 'все' : '—'}</option>
+              <option value="">— выберите —</option>
               {groups.map((g) => <option key={g.value} value={g.value}>{g.label}</option>)}
             </Select>
           </Field>
@@ -128,6 +138,9 @@ export default function Archive() {
         </div>
       </Card>
 
+      {!ready ? (
+        <Card><Empty>Выберите факультет и группу, чтобы увидеть календарь</Empty></Card>
+      ) : (
       <Card className="!p-4 sm:!p-5">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
@@ -171,6 +184,7 @@ export default function Archive() {
         </div>
         {!busy && total === 0 && <Empty>В этом месяце записей нет</Empty>}
       </Card>
+      )}
 
       <AnimatePresence>
         {drawer && (

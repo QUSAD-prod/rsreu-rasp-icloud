@@ -46,7 +46,7 @@ func TestMirrorGroupCommitsDiscoveredWeeks(t *testing.T) {
 	s := New(env, st, catalog.New(st, ts.URL, "test"))
 	client := rsreu.New(ts.URL, "test", 5*time.Second, 0)
 
-	a, u, d, wok, wfail, ok := s.mirrorGroup(context.Background(), client, "4", "882", 0, true)
+	a, u, d, wok, wfail, ok := s.mirrorGroup(context.Background(), client, "4", "882", 0, mirrorScope{mode: "full"})
 	if !ok {
 		t.Fatal("группа должна была обработаться")
 	}
@@ -104,7 +104,7 @@ func TestMirrorIncrementalSkipsCoveredPastWeeks(t *testing.T) {
 	client := rsreu.New(ts.URL, "test", 5*time.Second, 0)
 	ctx := context.Background()
 
-	if _, _, _, wok, _, ok := s.mirrorGroup(ctx, client, "4", "882", 0, true); !ok || wok != 20 {
+	if _, _, _, wok, _, ok := s.mirrorGroup(ctx, client, "4", "882", 0, mirrorScope{mode: "full"}); !ok || wok != 20 {
 		t.Fatalf("полный проход: ok=%v weeks=%d", ok, wok)
 	}
 	weeks := rsreu.ParseWeeks(string(page))
@@ -119,7 +119,7 @@ func TestMirrorIncrementalSkipsCoveredPastWeeks(t *testing.T) {
 		}
 	}
 	before := dated.Load()
-	_, _, _, wok2, wfail2, ok2 := s.mirrorGroup(ctx, client, "4", "882", 0, false)
+	_, _, _, wok2, wfail2, ok2 := s.mirrorGroup(ctx, client, "4", "882", 0, mirrorScope{mode: "incremental"})
 	if !ok2 || wfail2 != 0 {
 		t.Fatalf("инкрементальный проход: ok=%v fail=%d", ok2, wfail2)
 	}
@@ -176,7 +176,7 @@ func TestMirrorIncrementalHealsGaps(t *testing.T) {
 	if gap == "" {
 		t.Skip("в фикстуре нет прошлых недель относительно текущей даты")
 	}
-	_, _, _, wok, wfail, ok := s.mirrorGroup(context.Background(), client, "4", "882", 0, false)
+	_, _, _, wok, wfail, ok := s.mirrorGroup(context.Background(), client, "4", "882", 0, mirrorScope{mode: "incremental"})
 	if !ok || wfail != 0 {
 		t.Fatalf("ok=%v fail=%d", ok, wfail)
 	}
@@ -203,15 +203,15 @@ func TestMirrorModeDecision(t *testing.T) {
 	ws, _ := time.ParseInLocation(model.DateFormat, curMonday, time.UTC)
 	we := ws.AddDate(0, 0, 6).Format(model.DateFormat)
 
-	if full, reason := s.mirrorMode(now); !full || reason != "бэкап пуст" {
-		t.Fatalf("пустой бэкап: full=%v reason=%q", full, reason)
+	if full, reason := s.mirrorMode(now); !full || reason != "БД пуста" {
+		t.Fatalf("пустая БД: full=%v reason=%q", full, reason)
 	}
 	// покрыта текущая неделя → инкрементальный
 	if _, _, _, err := st.ReplaceWeek(nil, "4", "882", curMonday, we); err != nil {
 		t.Fatal(err)
 	}
 	if full, _ := s.mirrorMode(now); full {
-		t.Fatal("свежий бэкап должен быть incremental")
+		t.Fatal("свежая БД должна быть incremental")
 	}
 	// только старая неделя → полный
 	st2, err := store.Open(t.TempDir())
@@ -223,8 +223,8 @@ func TestMirrorModeDecision(t *testing.T) {
 	if _, _, _, err := st2.ReplaceWeek(nil, "4", "882", "2020-01-06", "2020-01-12"); err != nil {
 		t.Fatal(err)
 	}
-	if full, reason := s2.mirrorMode(now); !full || reason != "бэкап отстал" {
-		t.Fatalf("старый бэкап: full=%v reason=%q", full, reason)
+	if full, reason := s2.mirrorMode(now); !full || reason != "БД отстала" {
+		t.Fatalf("старая БД: full=%v reason=%q", full, reason)
 	}
 	// старая неделя, но проход был недавно (каникулы: источник не предлагает
 	// текущую неделю) → инкрементальный, без вечного полного прохода
@@ -267,7 +267,7 @@ func TestMirrorPassParallelWorkers(t *testing.T) {
 		MirrorWorkers: 4, MirrorEnabled: true, MirrorStart: "01:00", WindowBack: 30, WindowForward: 30})
 	s := testService(t, ts.URL, st)
 
-	s.MirrorPass("manual", []string{"4"})
+	s.MirrorPass("manual", []string{"4"}, MirrorOpts{})
 
 	ms, _ := s.MirrorState()
 	if ms.Running || ms.GroupsTotal != 3 || ms.GroupsDone != 3 || ms.GroupsFailed != 0 {
@@ -290,7 +290,7 @@ func TestMirrorPassParallelWorkers(t *testing.T) {
 	}
 	// повторный проход — инкрементальный: прошлых недель нет, текущая+будущая
 	// уже покрыты, но текущая и будущая переспрашиваются всегда
-	s.MirrorPass("cron", []string{"4"})
+	s.MirrorPass("cron", []string{"4"}, MirrorOpts{})
 	ms2, _ := s.MirrorState()
 	if ms2.Mode != "incremental" {
 		t.Fatalf("второй проход должен быть incremental: %+v", ms2)
@@ -404,6 +404,158 @@ func TestFetchRetryPauseIsGlobal(t *testing.T) {
 	gap := time.Duration(bRan.Load() - aFailed.Load())
 	if gap < 4500*time.Millisecond {
 		t.Fatalf("B не подождал общую паузу: %v", gap)
+	}
+}
+
+// current: только текущая и будущие недели; прошлые пробелы НЕ догоняются.
+func TestMirrorCurrentModeSkipsAllPast(t *testing.T) {
+	page, err := os.ReadFile("../rsreu/testdata/week-2026-12-07.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dated atomic.Int64
+	ts := fixtureServer(t, page, &dated)
+	defer ts.Close()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	s := testService(t, ts.URL, st)
+	client := rsreu.New(ts.URL, "test", 5*time.Second, 0)
+
+	weeks := rsreu.ParseWeeks(string(page))
+	curMonday := rsreu.MondayOf(time.Now().In(time.UTC)).Format(model.DateFormat)
+	gap := ""
+	wantDated, wantCommits := 0, 0
+	for _, w := range weeks {
+		if w < curMonday && gap == "" {
+			gap = w // непокрытая прошлая — current не должен её трогать
+			continue
+		}
+		ws, _ := time.ParseInLocation(model.DateFormat, w, time.UTC)
+		if _, _, _, err := st.ReplaceWeek(nil, "4", "882", w, ws.AddDate(0, 0, 6).Format(model.DateFormat)); err != nil {
+			t.Fatal(err)
+		}
+		if w > curMonday {
+			wantDated++
+		}
+		if w >= curMonday {
+			wantCommits++
+		}
+	}
+	if gap == "" {
+		t.Skip("в фикстуре нет прошлых недель относительно текущей даты")
+	}
+	_, _, _, wok, wfail, ok := s.mirrorGroup(context.Background(), client, "4", "882", 0, mirrorScope{mode: "current"})
+	if !ok || wfail != 0 {
+		t.Fatalf("ok=%v fail=%d", ok, wfail)
+	}
+	if got := int(dated.Load()); got != wantDated {
+		t.Fatalf("запросов недель %d, хочу %d (только будущие)", got, wantDated)
+	}
+	if wok != wantCommits {
+		t.Fatalf("коммитов %d, хочу %d", wok, wantCommits)
+	}
+	if s.st.CoveredWeeks("4", "882")[gap] {
+		t.Fatalf("current догнал прошлый пробел %s", gap)
+	}
+}
+
+// range: недели периода переспрашиваются, даже если уже покрыты; вне периода — нет.
+func TestMirrorRangeModeRefetchesPeriod(t *testing.T) {
+	page, err := os.ReadFile("../rsreu/testdata/week-2026-12-07.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dated atomic.Int64
+	ts := fixtureServer(t, page, &dated)
+	defer ts.Close()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	s := testService(t, ts.URL, st)
+	client := rsreu.New(ts.URL, "test", 5*time.Second, 0)
+
+	weeks := rsreu.ParseWeeks(string(page))
+	curMonday := rsreu.MondayOf(time.Now().In(time.UTC)).Format(model.DateFormat)
+	past := []string{}
+	for _, w := range weeks {
+		if w < curMonday {
+			past = append(past, w)
+		}
+		ws, _ := time.ParseInLocation(model.DateFormat, w, time.UTC)
+		if _, _, _, err := st.ReplaceWeek(nil, "4", "882", w, ws.AddDate(0, 0, 6).Format(model.DateFormat)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(past) < 2 {
+		t.Skip("в фикстуре меньше двух прошлых недель относительно текущей даты")
+	}
+	from, to := past[0], past[1]
+	wantDated, wantCommits := 0, 0
+	for _, w := range weeks {
+		ws, _ := time.ParseInLocation(model.DateFormat, w, time.UTC)
+		if w <= to && ws.AddDate(0, 0, 6).Format(model.DateFormat) >= from {
+			wantCommits++
+			if w != curMonday {
+				wantDated++
+			}
+		}
+	}
+	_, _, _, wok, wfail, ok := s.mirrorGroup(context.Background(), client, "4", "882", 0,
+		mirrorScope{mode: "range", from: from, to: to})
+	if !ok || wfail != 0 {
+		t.Fatalf("ok=%v fail=%d", ok, wfail)
+	}
+	if got := int(dated.Load()); got != wantDated {
+		t.Fatalf("запросов недель %d, хочу %d (период %s..%s)", got, wantDated, from, to)
+	}
+	if wok != wantCommits {
+		t.Fatalf("коммитов %d, хочу %d", wok, wantCommits)
+	}
+}
+
+// full: покрытые прошлые недели переспрашиваются заново.
+func TestMirrorFullRefetchesCoveredPast(t *testing.T) {
+	page, err := os.ReadFile("../rsreu/testdata/week-2026-12-07.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dated atomic.Int64
+	ts := fixtureServer(t, page, &dated)
+	defer ts.Close()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	s := testService(t, ts.URL, st)
+	client := rsreu.New(ts.URL, "test", 5*time.Second, 0)
+
+	weeks := rsreu.ParseWeeks(string(page))
+	curMonday := rsreu.MondayOf(time.Now().In(time.UTC)).Format(model.DateFormat)
+	wantDated := 0
+	for _, w := range weeks {
+		ws, _ := time.ParseInLocation(model.DateFormat, w, time.UTC)
+		if _, _, _, err := st.ReplaceWeek(nil, "4", "882", w, ws.AddDate(0, 0, 6).Format(model.DateFormat)); err != nil {
+			t.Fatal(err)
+		}
+		if w != curMonday {
+			wantDated++
+		}
+	}
+	_, _, _, wok, wfail, ok := s.mirrorGroup(context.Background(), client, "4", "882", 0, mirrorScope{mode: "full"})
+	if !ok || wfail != 0 {
+		t.Fatalf("ok=%v fail=%d", ok, wfail)
+	}
+	if got := int(dated.Load()); got != wantDated {
+		t.Fatalf("запросов недель %d, хочу %d (все кроме текущей со страницы)", got, wantDated)
+	}
+	if wok != len(weeks) {
+		t.Fatalf("коммитов %d, хочу %d", wok, len(weeks))
 	}
 }
 

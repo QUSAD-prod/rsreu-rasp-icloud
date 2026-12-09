@@ -19,7 +19,6 @@ type Settings struct {
 	Retries              int `json:"retries"`
 	AlarmMinutes         int `json:"alarm_minutes"`
 	ArchiveRetentionDays int `json:"archive_retention_days"`
-	BackupKeep           int `json:"backup_keep"`
 
 	// зеркало источника: все факультеты/группы, nightly; подписки обновляются из него
 	MirrorEnabled bool   `json:"mirror_enabled"`
@@ -45,7 +44,6 @@ func DefaultSettings() Settings {
 		Retries:              3,
 		AlarmMinutes:         0,
 		ArchiveRetentionDays: 0,
-		BackupKeep:           3,
 		MirrorEnabled:        true,
 		MirrorStart:          "01:00",
 		MirrorDelayMS:        400,
@@ -73,7 +71,6 @@ func (s *Settings) Normalize() error {
 	s.RequestTimeoutSec = clamp(s.RequestTimeoutSec, 5, 120, 25)
 	s.Retries = clamp(s.Retries, 0, 6, 3)
 	s.AlarmMinutes = clamp(s.AlarmMinutes, 0, 240, 0)
-	s.BackupKeep = clamp(s.BackupKeep, 1, 90, 3)
 	if s.ArchiveRetentionDays < 0 {
 		s.ArchiveRetentionDays = 0
 	}
@@ -81,7 +78,7 @@ func (s *Settings) Normalize() error {
 		return fmt.Errorf("mirror_start должен быть HH:MM")
 	}
 	s.MirrorDelayMS = clamp(s.MirrorDelayMS, 100, 10000, 400)
-	s.MirrorWorkers = clamp(s.MirrorWorkers, 4, 8, 6)
+	s.MirrorWorkers = clamp(s.MirrorWorkers, 1, 25, 6)
 	return nil
 }
 

@@ -109,11 +109,6 @@ func Open(dir string) (*Store, error) {
 func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) Path() string { return s.path }
 
-func (s *Store) Backup(dst string) error {
-	_, err := s.db.Exec("VACUUM INTO ?", dst)
-	return err
-}
-
 // ─────────── миграции ───────────
 
 func tableCols(db *sql.DB, table string) (map[string]bool, error) {
@@ -142,14 +137,6 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if !evCols["faculty"] || !evCols["group_id"] {
-		var n int
-		s.db.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&n)
-		if n > 0 {
-			dir := filepath.Join(filepath.Dir(s.path), "backups")
-			if err := os.MkdirAll(dir, 0o755); err == nil {
-				_ = s.Backup(filepath.Join(dir, "pre-migrate-"+time.Now().Format("20060102-150405")+".db"))
-			}
-		}
 		if !evCols["faculty"] {
 			if _, err := s.db.Exec(`ALTER TABLE events ADD COLUMN faculty TEXT NOT NULL DEFAULT ''`); err != nil {
 				return err
@@ -261,9 +248,6 @@ func (s *Store) InitSettings(def model.Settings) error {
 	if err == nil {
 		var cur model.Settings
 		if json.Unmarshal([]byte(raw), &cur) == nil {
-			if cur.BackupKeep == 0 {
-				cur.BackupKeep = def.BackupKeep
-			}
 			// старые БД без mirror-полей: зеркало включено по умолчанию
 			if !strings.Contains(raw, `"mirror_enabled"`) {
 				cur.MirrorEnabled = true
@@ -507,7 +491,7 @@ func (s *Store) ReplaceWeek(lessons []model.Lesson, faculty, group, from, to str
 		}
 	}
 	// покрытие недели фиксируем в той же транзакции: инкрементальный проход
-	// пропускает только недели, реально сохранённые в бэкап
+	// пропускает только недели, реально сохранённые в БД
 	if _, err := tx.Exec(`INSERT INTO mirror_weeks(faculty,group_id,week_start,fetched_at,lessons)
 		VALUES(?,?,?,?,?)
 		ON CONFLICT(faculty,group_id,week_start) DO UPDATE SET fetched_at=excluded.fetched_at, lessons=excluded.lessons`,
@@ -519,7 +503,7 @@ func (s *Store) ReplaceWeek(lessons []model.Lesson, faculty, group, from, to str
 
 // ─────────── покрытие зеркала ───────────
 
-// CoveredWeeks — недели группы, уже сохранённые в бэкап (включая пустые).
+// CoveredWeeks — недели группы, уже сохранённые в БД (включая пустые).
 func (s *Store) CoveredWeeks(faculty, group string) map[string]bool {
 	out := map[string]bool{}
 	rows, err := s.db.Query(`SELECT week_start FROM mirror_weeks WHERE faculty=? AND group_id=?`, faculty, group)

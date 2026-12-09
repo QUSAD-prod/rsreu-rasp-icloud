@@ -209,9 +209,34 @@ func (s *Server) mirror(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"state": st, "history": hist})
 }
 
-// POST /api/mirror — ручной полный проход
+// POST /api/mirror — ручной проход: {mode: full|current|range, from, to}.
+// Пустое тело → авто (full/incremental по покрытию БД).
 func (s *Server) mirrorRun(w http.ResponseWriter, r *http.Request) {
-	if err := s.svc.TriggerMirror(); err != nil {
+	var in struct {
+		Mode string `json:"mode"`
+		From string `json:"from"`
+		To   string `json:"to"`
+	}
+	if r.ContentLength != 0 {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&in); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "bad json"})
+			return
+		}
+	}
+	switch in.Mode {
+	case "", "full", "current":
+	case "range":
+		from, err1 := time.Parse(model.DateFormat, in.From)
+		to, err2 := time.Parse(model.DateFormat, in.To)
+		if err1 != nil || err2 != nil || from.After(to) {
+			writeJSON(w, 422, map[string]string{"error": "период: нужны даты from и to (ГГГГ-ММ-ДД), from не позже to"})
+			return
+		}
+	default:
+		writeJSON(w, 422, map[string]string{"error": "неизвестный режим: full, current или range"})
+		return
+	}
+	if err := s.svc.TriggerMirror(syncer.MirrorOpts{Mode: in.Mode, From: in.From, To: in.To}); err != nil {
 		writeJSON(w, 409, map[string]string{"error": "проход зеркала уже выполняется"})
 		return
 	}

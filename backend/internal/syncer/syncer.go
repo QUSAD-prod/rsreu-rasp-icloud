@@ -9,7 +9,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -64,7 +63,6 @@ type Service struct {
 	pauseUntil time.Time
 
 	pruneID  cron.EntryID
-	backupID cron.EntryID
 	mirrorID cron.EntryID
 }
 
@@ -138,9 +136,9 @@ func (s *Service) Start() {
 	if s.env.RunOnStart {
 		go func() {
 			time.Sleep(20 * time.Second)
-			// бэкап пуст/отстал → сходу полный проход; свежий → только пересборка фидов
+			// БД пуста/отстала → сходу полный проход; свежая → только пересборка фидов
 			if full, _ := s.mirrorMode(time.Now().In(s.env.Loc)); full {
-				s.MirrorPass("startup", nil)
+				s.MirrorPass("startup", nil, MirrorOpts{})
 			} else {
 				s.Run("startup")
 			}
@@ -157,7 +155,7 @@ func (s *Service) State() State {
 	st.Running = s.running.Load()
 	st.NextRuns = nil
 	for _, e := range s.cr.Entries() {
-		if e.ID == s.pruneID || e.ID == s.backupID {
+		if e.ID == s.pruneID {
 			continue
 		}
 		st.NextRuns = append(st.NextRuns, e.Next.In(s.env.Loc).Format(time.RFC3339))
@@ -175,15 +173,14 @@ func (s *Service) Reschedule() error {
 			log.Printf("архив: удалено %d старых записей", n)
 		}
 	})
-	s.backupID, _ = s.cr.AddFunc("30 3 * * *", s.backup)
 	if cfg.MirrorEnabled {
 		p := strings.Split(cfg.MirrorStart, ":")
 		h, _ := strconv.Atoi(p[0])
 		m, _ := strconv.Atoi(p[1])
-		s.mirrorID, _ = s.cr.AddFunc(fmt.Sprintf("%d %d * * *", m, h), func() { go s.MirrorPass("cron", nil) })
+		s.mirrorID, _ = s.cr.AddFunc(fmt.Sprintf("%d %d * * *", m, h), func() { go s.MirrorPass("cron", nil, MirrorOpts{}) })
 	}
 	s.cr.Start()
-	log.Printf("планировщик: зеркало=%v в %s, бэкап в 03:30, чистка архива в 04:00",
+	log.Printf("планировщик: зеркало=%v в %s, чистка архива в 04:00",
 		cfg.MirrorEnabled, cfg.MirrorStart)
 	return nil
 }
@@ -209,7 +206,7 @@ func (s *Service) RemoveFeed(faculty, group string) {
 	}
 }
 
-// Run — пересборка календарей всех подписок из общего бэкапа, без запросов
+// Run — пересборка календарей всех подписок из единой БД, без запросов
 // к источнику. Источник ходит только зеркало (ночью/вручную/при регистрации).
 func (s *Service) Run(trigger string) {
 	deadline := time.Now().Add(90 * time.Second)
@@ -251,7 +248,7 @@ func (s *Service) Run(trigger string) {
 	s.mu.RUnlock()
 
 	now := time.Now().In(s.env.Loc).Format(time.RFC3339)
-	msg := fmt.Sprintf("фиды пересобраны из бэкапа: %d групп (сбоев %d), событий: %d",
+	msg := fmt.Sprintf("фиды пересобраны из БД: %d групп (сбоев %d), событий: %d",
 		rebuilt, failed, totalEvents)
 	s.mu.Lock()
 	s.state.LastCheck = now
@@ -272,8 +269,8 @@ func (s *Service) Run(trigger string) {
 	log.Printf("прогон[%s]: %s", trigger, msg)
 }
 
-// TriggerGroup — новая подписка. Группа уже покрыта бэкапом → фид сразу
-// пересобирается из него; иначе одиночный проход группы по источнику.
+// TriggerGroup — новая подписка. Группа уже покрыта БД → фид сразу
+// пересобирается из неё; иначе одиночный проход группы по источнику.
 func (s *Service) TriggerGroup(sub model.Subscription) {
 	go func() {
 		cfg := s.st.Settings()
@@ -289,7 +286,7 @@ func (s *Service) TriggerGroup(sub model.Subscription) {
 				return
 			}
 			s.st.TouchSubscription(sub.ID, time.Now().In(s.env.Loc).Format(time.RFC3339))
-			log.Printf("догон группы %s: фид пересобран из бэкапа", sub.Group)
+			log.Printf("догон группы %s: фид пересобран из БД", sub.Group)
 			return
 		}
 
@@ -303,7 +300,7 @@ func (s *Service) TriggerGroup(sub model.Subscription) {
 		client := rsreu.New(s.env.SourceURL, s.env.UserAgent,
 			time.Duration(cfg.RequestTimeoutSec)*time.Second, 0)
 		delay := time.Duration(cfg.MirrorDelayMS) * time.Millisecond
-		a, u, d, wok, wfail, ok := s.mirrorGroup(ctx, client, sub.Faculty, sub.Group, delay, true)
+		a, u, d, wok, wfail, ok := s.mirrorGroup(ctx, client, sub.Faculty, sub.Group, delay, mirrorScope{mode: "full"})
 		run.Added, run.Updated, run.Removed = a, u, d
 		run.WeeksOK, run.WeeksFailed = wok, wfail
 		switch {
@@ -399,27 +396,6 @@ func (s *Service) rebuildICS(cfg model.Settings, sub model.Subscription) error {
 	}
 	s.mu.Unlock()
 	return nil
-}
-
-// backup — ежедневный VACUUM INTO + ротация последних BackupKeep файлов.
-func (s *Service) backup() {
-	dir := filepath.Join(s.env.DataDir, "backups")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		log.Printf("бэкап: %v", err)
-		return
-	}
-	dst := filepath.Join(dir, "schedule-"+time.Now().In(s.env.Loc).Format("20060102-150405")+".db")
-	if err := s.st.Backup(dst); err != nil {
-		log.Printf("бэкап: %v", err)
-		return
-	}
-	keep := s.st.Settings().BackupKeep
-	files, _ := filepath.Glob(filepath.Join(dir, "schedule-*.db"))
-	sort.Strings(files) // имена с таймстампом сортируются хронологически
-	for i := 0; i < len(files)-keep; i++ {
-		os.Remove(files[i])
-	}
-	log.Printf("бэкап: %s (хранится %d)", filepath.Base(dst), keep)
 }
 
 func etag(b []byte) string {

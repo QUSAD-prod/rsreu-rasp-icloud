@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,47 +16,8 @@ import (
 	"github.com/local/rsreu-schedule/internal/store"
 )
 
-func TestBackupRotation(t *testing.T) {
-	dir := t.TempDir()
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	cfg := model.DefaultSettings()
-	cfg.BackupKeep = 3
-	if err := st.InitSettings(cfg); err != nil {
-		t.Fatal(err)
-	}
-	env := config.Env{DataDir: dir, Loc: time.UTC}
-	s := New(env, st, catalog.New(st, "", ""))
-
-	bdir := filepath.Join(dir, "backups")
-	os.MkdirAll(bdir, 0o755)
-	for i := 1; i <= 5; i++ {
-		os.WriteFile(filepath.Join(bdir, "schedule-2026010"+string(rune('0'+i))+"-033000.db"), []byte("x"), 0o644)
-	}
-	// посторонний файл ротация трогать не должна
-	os.WriteFile(filepath.Join(bdir, "pre-migrate-20260101-000000.db"), []byte("x"), 0o644)
-
-	s.backup()
-
-	files, _ := filepath.Glob(filepath.Join(bdir, "schedule-*.db"))
-	if len(files) != 3 {
-		t.Fatalf("после ротации schedule-файлов %d, хочу 3", len(files))
-	}
-	if _, err := os.Stat(filepath.Join(bdir, "pre-migrate-20260101-000000.db")); err != nil {
-		t.Fatal("pre-migrate бэкап удалён ротацией")
-	}
-	// свежий бэкап — самый новый по имени
-	newest := files[len(files)-1]
-	if fi, err := os.Stat(newest); err != nil || fi.Size() == 0 {
-		t.Fatalf("новый бэкап пуст: %v", err)
-	}
-}
-
-// Run пересобирает фиды из бэкапа и не ходит на источник.
-func TestRunRebuildsFromBackupWithoutSource(t *testing.T) {
+// Run пересобирает фиды из БД и не ходит на источник.
+func TestRunRebuildsFromDBWithoutSource(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("Run не должен ходить на источник: %s", r.URL)
 	}))
@@ -98,7 +58,7 @@ func TestRunRebuildsFromBackupWithoutSource(t *testing.T) {
 	}
 }
 
-// новая подписка на покрытую группу: фид сразу из бэкапа, без источника.
+// новая подписка на покрытую группу: фид сразу из БД, без источника.
 func TestTriggerGroupFromCoverage(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("догон покрытой группы не должен ходить на источник: %s", r.URL)
@@ -135,7 +95,7 @@ func TestTriggerGroupFromCoverage(t *testing.T) {
 	}
 	data, err := os.ReadFile(s.feedPath(sub.Faculty, sub.Group))
 	if err != nil || !strings.Contains(string(data), "Физика") {
-		t.Fatalf("фид не пересобран из бэкапа: %v", err)
+		t.Fatalf("фид не пересобран из БД: %v", err)
 	}
 }
 
