@@ -38,7 +38,7 @@ services:
 
     labels:
       traefik.enable: "${TRAEFIK_ENABLE:-false}"
-      traefik.docker.network: "${PROXY_NETWORK:-edge}"
+      traefik.docker.network: "${PROXY_NETWORK:-qusad-portfolio_default}"
       traefik.http.routers.rsreu.rule: "Host(`${DOMAIN:-localhost}`) && PathPrefix(`${APP_BASE_PATH:-/}`)"
       traefik.http.routers.rsreu.entrypoints: "${TRAEFIK_ENTRYPOINTS:-websecure}"
       traefik.http.routers.rsreu.tls: "true"
@@ -69,4 +69,4 @@ services:
 networks:
   proxy:
     external: true
-    name: ${PROXY_NETWORK:-edge}
+    name: ${PROXY_NETWORK:-qusad-portfolio_default}

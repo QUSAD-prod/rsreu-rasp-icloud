@@ -42,30 +42,32 @@ npm run dev   # http://localhost:5173, /api и /feed проксируются н
 
 ## Деплой на VPS (Docker Compose)
 
-Один контейнер, ничего доустанавливать не нужно. На VPS уже работает общий
-Caddy — стек `edge` из репозитория портфолио (`QUSAD.prod-development/deploy/edge`,
-сеть `edge`, домены `qusad-prod.com` и др.). Расписание подключается к той же
-сети и получает поддомен `schedule.qusad-prod.com` (блок уже добавлен в Caddyfile
-edge; пошаговая инструкция — в DEPLOY.md того репозитория, раздел 7).
+Один контейнер, ничего доустанавливать не нужно. На VPS уже работает Caddy
+портфолио (`QUSAD.prod-development`, standalone-режим: `deploy/caddy/Caddyfile`,
+сеть `qusad-portfolio_default`, порты 80/443). Расписание подключается к этой
+сети и получает поддомен `schedule.qusad-prod.com` — блок уже добавлен в
+Caddyfile портфолио. Пошаговая инструкция — в DEPLOY.md того репозитория.
 
 Нужна только A-запись `schedule.qusad-prod.com` на IP сервера.
 
 ```bash
-git clone <ваш-репозиторий> /opt/rsreu-schedule && cd /opt/rsreu-schedule
+git clone <ваш-репозиторий> /opt/rsreu-rasp-icloud && cd /opt/rsreu-rasp-icloud
 cp .env.example .env
-nano .env                      # ADMIN_PASSWORD обязательно; остальное уже под edge
+nano .env                      # ADMIN_PASSWORD обязательно; остальное уже настроено
 docker compose up -d --build
 docker compose logs -f schedule
-# если блок schedule добавляли в Caddyfile после запуска edge:
-cd /opt/edge && docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile
+# перечитать Caddyfile портфолио без простоя:
+cd /opt/QUSAD.prod-development && docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile
 ```
 
 Проверка: `curl http://127.0.0.1:8090/healthz` → `{"ok":true}`,
 снаружи `https://schedule.qusad-prod.com/join`.
 
-Если общего Caddy нет и ставить его не хочется — `BIND_ADDRESS=0.0.0.0`,
-`PUBLIC_BASE_URL=http://<IP>:8090`, `TRAEFIK_ENABLE=false` (без HTTPS).
-Сеть `edge` в этом случае создаётся вручную: `docker network create edge`.
+Если на VPS вместо standalone поднят общий стек `edge` (`deploy/edge`) —
+поставьте `PROXY_NETWORK=edge` и обновите Caddyfile edge (блок там тоже есть).
+
+Без reverse-proxy вообще: `BIND_ADDRESS=0.0.0.0`, `PUBLIC_BASE_URL=http://<IP>:8090`,
+`TRAEFIK_ENABLE=false` (без HTTPS); внешнюю сеть создать вручную.
 
 ### Ключевые переменные `.env`
 
@@ -77,7 +79,7 @@ cd /opt/edge && docker compose exec caddy caddy reload --config /etc/caddy/Caddy
 | `DOMAIN` | домен (для Traefik-labels, если включены) |
 | `TRAEFIK_ENABLE` | `false` за Caddy; `true` — включить Traefik-labels |
 | `TRAEFIK_ENTRYPOINTS` / `TRAEFIK_CERTRESOLVER` | `websecure` / `letsencrypt` |
-| `PROXY_NETWORK` | внешняя docker-сеть прокси (по умолчанию `edge` — стек Caddy портфолио) |
+| `PROXY_NETWORK` | внешняя docker-сеть прокси (по умолчанию `qusad-portfolio_default`; `edge` — если поднят общий стек) |
 | `BIND_ADDRESS` / `HOST_PORT` | loopback-публикация `127.0.0.1:8090` |
 | `FACULTY` / `GROUP` | группа админ-панели по умолчанию (id с сайта, напр. `4` / `882`) |
 | `FEED_TOKEN` | токен фида админ-группы; пусто → сгенерируется |
