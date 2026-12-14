@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -97,13 +98,21 @@ func Open(dir string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1) // SQLite: один писатель, простая и быстрая модель
 	if _, err := db.Exec(schema); err != nil {
+		db.Close()
 		return nil, err
 	}
 	s := &Store{db: db, path: path}
 	if err := s.migrate(); err != nil {
+		db.Close()
 		return nil, fmt.Errorf("миграция: %w", err)
 	}
 	return s, nil
+}
+
+// Проверяем чтение таблицы, а не только открытое TCP-соединение с веб-сервером.
+func (s *Store) Check(ctx context.Context) error {
+	var n int
+	return s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM kv LIMIT 1)").Scan(&n)
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -221,7 +230,7 @@ func (s *Store) backfillCoverage() error {
 		if err != nil {
 			continue
 		}
-		monday := t.AddDate(0, 0, -((int(t.Weekday())+6)%7)).Format(model.DateFormat)
+		monday := t.AddDate(0, 0, -((int(t.Weekday()) + 6) % 7)).Format(model.DateFormat)
 		counts[key{f, g, monday}]++
 	}
 	rows.Close()
@@ -247,7 +256,9 @@ func (s *Store) InitSettings(def model.Settings) error {
 	err := s.db.QueryRow(`SELECT value FROM kv WHERE key='settings'`).Scan(&raw)
 	if err == nil {
 		var cur model.Settings
-		if json.Unmarshal([]byte(raw), &cur) == nil {
+		if err := json.Unmarshal([]byte(raw), &cur); err != nil {
+			return fmt.Errorf("повреждены настройки: %w", err)
+		} else {
 			// старые БД без mirror-полей: зеркало включено по умолчанию
 			if !strings.Contains(raw, `"mirror_enabled"`) {
 				cur.MirrorEnabled = true
@@ -264,6 +275,9 @@ func (s *Store) InitSettings(def model.Settings) error {
 			s.cfg = &cur
 			return nil
 		}
+	}
+	if err != sql.ErrNoRows {
+		return err
 	}
 	b, _ := json.Marshal(def)
 	_, err = s.db.Exec(`INSERT INTO kv(key,value) VALUES('settings',?)
@@ -326,27 +340,36 @@ func scanSub(sc interface{ Scan(...any) error }) (model.Subscription, error) {
 // EnsureSubscription возвращает существующую подписку пары faculty+group
 // или создаёт новую с переданным токеном. created=false → ссылка уже была.
 func (s *Store) EnsureSubscription(faculty, group, label, token string) (model.Subscription, bool, error) {
-	var sub model.Subscription
-	err := s.db.QueryRow(`SELECT `+subCols+` FROM subscriptions WHERE faculty=? AND group_id=?`,
-		faculty, group).Scan(&sub.ID, &sub.Faculty, &sub.Group, &sub.Label, &sub.Token, &sub.CreatedAt, &sub.LastSyncAt)
-	if err == nil {
-		if label != "" && sub.Label != label {
-			s.db.Exec(`UPDATE subscriptions SET label=? WHERE id=?`, label, sub.ID)
-			sub.Label = label
-		}
-		return sub, false, nil
-	}
-	if err != sql.ErrNoRows {
-		return sub, false, err
-	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := s.db.Exec(`INSERT INTO subscriptions(faculty,group_id,label,token,created_at) VALUES(?,?,?,?,?)`,
-		faculty, group, label, token, now)
+	tx, err := s.db.Begin()
 	if err != nil {
-		return sub, false, err
+		return model.Subscription{}, false, err
 	}
-	id, _ := res.LastInsertId()
-	return model.Subscription{ID: id, Faculty: faculty, Group: group, Label: label, Token: token, CreatedAt: now}, true, nil
+	defer tx.Rollback()
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := tx.Exec(`INSERT INTO subscriptions(faculty,group_id,label,token,created_at)
+		VALUES(?,?,?,?,?) ON CONFLICT(faculty,group_id) DO NOTHING`, faculty, group, label, token, now)
+	if err != nil {
+		return model.Subscription{}, false, err
+	}
+	inserted, err := res.RowsAffected()
+	if err != nil {
+		return model.Subscription{}, false, err
+	}
+	if inserted == 0 && label != "" {
+		if _, err := tx.Exec(`UPDATE subscriptions SET label=? WHERE faculty=? AND group_id=? AND label<>?`,
+			label, faculty, group, label); err != nil {
+			return model.Subscription{}, false, err
+		}
+	}
+	sub, err := scanSub(tx.QueryRow(`SELECT `+subCols+` FROM subscriptions WHERE faculty=? AND group_id=?`, faculty, group))
+	if err != nil {
+		return model.Subscription{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return model.Subscription{}, false, err
+	}
+	return sub, inserted == 1, nil
 }
 
 func (s *Store) Subscriptions() ([]model.Subscription, error) {
@@ -367,16 +390,13 @@ func (s *Store) Subscriptions() ([]model.Subscription, error) {
 }
 
 func (s *Store) SubscriptionByToken(token string) (model.Subscription, bool) {
-	subs, err := s.Subscriptions()
-	if err != nil {
-		return model.Subscription{}, false
-	}
-	for _, sub := range subs {
-		if model.TokenEqual(token, sub.Token) {
-			return sub, true
-		}
-	}
-	return model.Subscription{}, false
+	sub, err := s.LookupSubscription(token)
+	return sub, err == nil
+}
+
+// LookupSubscription отличает неизвестный токен от временного отказа SQLite.
+func (s *Store) LookupSubscription(token string) (model.Subscription, error) {
+	return scanSub(s.db.QueryRow(`SELECT `+subCols+` FROM subscriptions WHERE token=?`, token))
 }
 
 func (s *Store) DeleteSubscription(id int64) error {
@@ -384,8 +404,9 @@ func (s *Store) DeleteSubscription(id int64) error {
 	return err
 }
 
-func (s *Store) TouchSubscription(id int64, ts string) {
-	s.db.Exec(`UPDATE subscriptions SET last_sync_at=? WHERE id=?`, ts, id)
+func (s *Store) TouchSubscription(id int64, ts string) error {
+	_, err := s.db.Exec(`UPDATE subscriptions SET last_sync_at=? WHERE id=?`, ts, id)
+	return err
 }
 
 func (s *Store) SetSubscriptionToken(id int64, token string) error {
@@ -421,6 +442,12 @@ func (s *Store) EventCountsByGroup() (map[string]int, error) {
 // ReplaceWeek атомарно обновляет неделю ОДНОЙ группы: новые → insert,
 // изменённые → sequence+1, исчезнувшие → soft-delete (архив навсегда).
 func (s *Store) ReplaceWeek(lessons []model.Lesson, faculty, group, from, to string) (int, int, int, error) {
+	return s.ReplaceSourceWeek(lessons, faculty, group, from, to, false)
+}
+
+// ReplaceSourceWeek запрещает использовать неполную страницу без таблицы
+// как подтверждение отмены ранее загруженных занятий. Проверка и запись атомарны.
+func (s *Store) ReplaceSourceWeek(lessons []model.Lesson, faculty, group, from, to string, missingTable bool) (int, int, int, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, 0, 0, err
@@ -446,15 +473,33 @@ func (s *Store) ReplaceWeek(lessons []model.Lesson, faculty, group, from, to str
 		}
 		existing[uid] = p
 	}
-	rows.Close()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, 0, 0, err
+	}
+	if err := rows.Close(); err != nil {
+		return 0, 0, 0, err
+	}
+	if missingTable && len(existing) > 0 {
+		return 0, 0, 0, fmt.Errorf("неделя %s: таблица исчезла, сохраняю расписание", from)
+	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	added, updated, removed := 0, 0, 0
-	seen := make(map[string]bool, len(lessons))
+	seen := make(map[string]string, len(lessons))
 
 	for _, l := range lessons {
 		uid, hash := l.UID(faculty, group), l.Hash()
-		seen[uid] = true
+		if l.Date < from || l.Date > to {
+			return 0, 0, 0, fmt.Errorf("дата %s вне недели %s…%s", l.Date, from, to)
+		}
+		if prevHash, ok := seen[uid]; ok {
+			if prevHash != hash {
+				return 0, 0, 0, fmt.Errorf("разные занятия в одном слоте: %s %s", l.Date, l.Start)
+			}
+			continue
+		}
+		seen[uid] = hash
 		if p, ok := existing[uid]; ok {
 			if p.hash != hash {
 				if _, err := tx.Exec(`UPDATE events SET end_time=?,kind=?,subject=?,subgroup=?,teacher=?,room=?,raw=?,
@@ -483,7 +528,7 @@ func (s *Store) ReplaceWeek(lessons []model.Lesson, faculty, group, from, to str
 		added++
 	}
 	for uid, p := range existing {
-		if !seen[uid] {
+		if _, present := seen[uid]; !present {
 			if _, err := tx.Exec(`UPDATE events SET is_active=0, removed_at=? WHERE id=?`, now, p.id); err != nil {
 				return 0, 0, 0, err
 			}
@@ -495,13 +540,23 @@ func (s *Store) ReplaceWeek(lessons []model.Lesson, faculty, group, from, to str
 	if _, err := tx.Exec(`INSERT INTO mirror_weeks(faculty,group_id,week_start,fetched_at,lessons)
 		VALUES(?,?,?,?,?)
 		ON CONFLICT(faculty,group_id,week_start) DO UPDATE SET fetched_at=excluded.fetched_at, lessons=excluded.lessons`,
-		faculty, group, from, now, len(lessons)); err != nil {
+		faculty, group, from, now, len(seen)); err != nil {
 		return 0, 0, 0, err
 	}
-	return added, updated, removed, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, 0, 0, err
+	}
+	return added, updated, removed, nil
 }
 
 // ─────────── покрытие зеркала ───────────
+
+// HasCoverage не маскирует ошибки SQLite под пустое расписание.
+func (s *Store) HasCoverage(faculty, group string) (bool, error) {
+	var found bool
+	err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM mirror_weeks WHERE faculty=? AND group_id=?)", faculty, group).Scan(&found)
+	return found, err
+}
 
 // CoveredWeeks — недели группы, уже сохранённые в БД (включая пустые).
 func (s *Store) CoveredWeeks(faculty, group string) map[string]bool {
@@ -741,9 +796,6 @@ func (s *Store) Calendar(f Filter, sample int) ([]CalendarDay, int, error) {
 		return s.calendarMerged(where, args, sample)
 	}
 	var total int
-	if err := s.db.QueryRow("SELECT COUNT(*) FROM events WHERE "+where, args...).Scan(&total); err != nil {
-		return nil, 0, err
-	}
 	days := map[string]*CalendarDay{}
 	order := []string{}
 	rows, err := s.db.Query("SELECT date, COUNT(*) FROM events WHERE "+where+" GROUP BY date ORDER BY date", args...)
@@ -756,6 +808,7 @@ func (s *Store) Calendar(f Filter, sample int) ([]CalendarDay, int, error) {
 			rows.Close()
 			return nil, 0, err
 		}
+		total += d.Total
 		days[d.Date] = &d
 		order = append(order, d.Date)
 	}
@@ -802,9 +855,7 @@ func (s *Store) calendarMerged(where string, args []any, sample int) ([]Calendar
 	}
 	cte := "WITH m AS (SELECT " + mergedSelect + " FROM events WHERE " + where + " " + mergedGroup + ")"
 	var total int
-	if err := s.db.QueryRow(cte+" SELECT COUNT(*) FROM m", args...).Scan(&total); err != nil {
-		return nil, 0, err
-	}
+
 	days := map[string]*CalendarDay{}
 	order := []string{}
 	rows, err := s.db.Query(cte+" SELECT date, COUNT(*) FROM m GROUP BY date ORDER BY date", args...)
@@ -817,6 +868,7 @@ func (s *Store) calendarMerged(where string, args []any, sample int) ([]Calendar
 			rows.Close()
 			return nil, 0, err
 		}
+		total += d.Total
 		days[d.Date] = &d
 		order = append(order, d.Date)
 	}
@@ -901,6 +953,12 @@ func (s *Store) Prune(days int) (int64, error) {
 }
 
 // ─────────── runs ───────────
+
+// Вызывается сервером при запуске, но не параллельной CLI-командой.
+func (s *Store) InterruptRuns(now string) error {
+	_, err := s.db.Exec("UPDATE runs SET status='failed',finished_at=?,message='Прервано перезапуском сервера' WHERE status='running'", now)
+	return err
+}
 
 func (s *Store) AddRun(r model.Run) (int64, error) {
 	res, err := s.db.Exec(`INSERT INTO runs(faculty,group_id,started_at,status,trigger) VALUES(?,?,?,?,?)`,

@@ -107,11 +107,11 @@ func TestMirrorIncrementalSkipsCoveredPastWeeks(t *testing.T) {
 	if _, _, _, wok, _, ok := s.mirrorGroup(ctx, client, "4", "882", 0, mirrorScope{mode: "full"}); !ok || wok != 20 {
 		t.Fatalf("полный проход: ok=%v weeks=%d", ok, wok)
 	}
-	weeks := rsreu.ParseWeeks(string(page))
+	weeks, selected := rsreu.WeekSelection(string(page))
 	curMonday := rsreu.MondayOf(time.Now().In(time.UTC)).Format(model.DateFormat)
 	wantDated, wantCommits := 0, 0
 	for _, w := range weeks {
-		if w > curMonday {
+		if w >= curMonday && w != selected {
 			wantDated++
 		}
 		if w >= curMonday {
@@ -149,12 +149,12 @@ func TestMirrorIncrementalHealsGaps(t *testing.T) {
 	s := testService(t, ts.URL, st)
 	client := rsreu.New(ts.URL, "test", 5*time.Second, 0)
 
-	weeks := rsreu.ParseWeeks(string(page))
+	weeks, selected := rsreu.WeekSelection(string(page))
 	curMonday := rsreu.MondayOf(time.Now().In(time.UTC)).Format(model.DateFormat)
 	gap := ""
 	wantDated, wantCommits := 0, 0
 	for _, w := range weeks {
-		if w > curMonday {
+		if w >= curMonday && w != selected {
 			wantDated++
 		}
 		if w >= curMonday {
@@ -163,7 +163,9 @@ func TestMirrorIncrementalHealsGaps(t *testing.T) {
 		if w < curMonday {
 			if gap == "" {
 				gap = w // эту неделю оставляем непокрытой
-				wantDated++
+				if w != selected {
+					wantDated++
+				}
 				wantCommits++
 				continue
 			}
@@ -424,7 +426,7 @@ func TestMirrorCurrentModeSkipsAllPast(t *testing.T) {
 	s := testService(t, ts.URL, st)
 	client := rsreu.New(ts.URL, "test", 5*time.Second, 0)
 
-	weeks := rsreu.ParseWeeks(string(page))
+	weeks, selected := rsreu.WeekSelection(string(page))
 	curMonday := rsreu.MondayOf(time.Now().In(time.UTC)).Format(model.DateFormat)
 	gap := ""
 	wantDated, wantCommits := 0, 0
@@ -437,7 +439,7 @@ func TestMirrorCurrentModeSkipsAllPast(t *testing.T) {
 		if _, _, _, err := st.ReplaceWeek(nil, "4", "882", w, ws.AddDate(0, 0, 6).Format(model.DateFormat)); err != nil {
 			t.Fatal(err)
 		}
-		if w > curMonday {
+		if w >= curMonday && w != selected {
 			wantDated++
 		}
 		if w >= curMonday {
@@ -479,7 +481,7 @@ func TestMirrorRangeModeRefetchesPeriod(t *testing.T) {
 	s := testService(t, ts.URL, st)
 	client := rsreu.New(ts.URL, "test", 5*time.Second, 0)
 
-	weeks := rsreu.ParseWeeks(string(page))
+	weeks, selected := rsreu.WeekSelection(string(page))
 	curMonday := rsreu.MondayOf(time.Now().In(time.UTC)).Format(model.DateFormat)
 	past := []string{}
 	for _, w := range weeks {
@@ -500,7 +502,7 @@ func TestMirrorRangeModeRefetchesPeriod(t *testing.T) {
 		ws, _ := time.ParseInLocation(model.DateFormat, w, time.UTC)
 		if w <= to && ws.AddDate(0, 0, 6).Format(model.DateFormat) >= from {
 			wantCommits++
-			if w != curMonday {
+			if w != selected {
 				wantDated++
 			}
 		}
@@ -535,15 +537,14 @@ func TestMirrorFullRefetchesCoveredPast(t *testing.T) {
 	s := testService(t, ts.URL, st)
 	client := rsreu.New(ts.URL, "test", 5*time.Second, 0)
 
-	weeks := rsreu.ParseWeeks(string(page))
-	curMonday := rsreu.MondayOf(time.Now().In(time.UTC)).Format(model.DateFormat)
+	weeks, selected := rsreu.WeekSelection(string(page))
 	wantDated := 0
 	for _, w := range weeks {
 		ws, _ := time.ParseInLocation(model.DateFormat, w, time.UTC)
 		if _, _, _, err := st.ReplaceWeek(nil, "4", "882", w, ws.AddDate(0, 0, 6).Format(model.DateFormat)); err != nil {
 			t.Fatal(err)
 		}
-		if w != curMonday {
+		if w != selected {
 			wantDated++
 		}
 	}

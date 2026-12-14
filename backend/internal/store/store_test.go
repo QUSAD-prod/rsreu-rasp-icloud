@@ -441,3 +441,27 @@ func TestCalendarMergedCounts(t *testing.T) {
 		t.Fatalf("sample без объединённой пары из 3 групп: %+v", days[0].Items)
 	}
 }
+
+func TestConcurrentEnsureSubscription(t *testing.T) {
+	st := openTest(t)
+	type result struct {
+		sub     model.Subscription
+		created bool
+		err     error
+	}
+	start := make(chan struct{})
+	results := make(chan result, 2)
+	for _, token := range []string{"token-one", "token-two"} {
+		go func() {
+			<-start
+			sub, created, err := st.EnsureSubscription("4", "882", "447", token)
+			results <- result{sub, created, err}
+		}()
+	}
+	close(start)
+	a, b := <-results, <-results
+	if a.err != nil || b.err != nil || a.created == b.created ||
+		a.sub.ID != b.sub.ID || a.sub.Token != b.sub.Token {
+		t.Fatalf("concurrent registrations: %+v %+v", a, b)
+	}
+}

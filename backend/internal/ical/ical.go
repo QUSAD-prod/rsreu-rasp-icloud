@@ -23,6 +23,7 @@ func esc(s string) string {
 	s = strings.ReplaceAll(s, ";", `\;`)
 	s = strings.ReplaceAll(s, ",", `\,`)
 	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
 	s = strings.ReplaceAll(s, "\n", `\n`)
 	return s
 }
@@ -96,7 +97,7 @@ func Build(calName, tzName string, events []Event, refresh time.Duration, stamp 
 		L = append(L,
 			"BEGIN:VEVENT",
 			"UID:"+e.UID,
-			"DTSTAMP:"+stamp.UTC().Format("20060102T150405Z"),
+			"DTSTAMP:"+lm.UTC().Format("20060102T150405Z"),
 			fmt.Sprintf("SEQUENCE:%d", e.Sequence),
 			dt(e.Start), dtEnd(e.End),
 			"SUMMARY:"+esc(e.Summary),

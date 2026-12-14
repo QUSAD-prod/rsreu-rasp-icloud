@@ -1,11 +1,14 @@
 package web
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"html"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -55,7 +58,7 @@ func (s *Server) loadIndex() {
 		"publicBaseUrl": s.env.PublicBaseURL,
 		"timezone":      s.env.TZName,
 	})
-	inject := `<base href="` + s.env.BasePath + `/">` +
+	inject := `<base href="` + html.EscapeString(s.env.BasePath) + `/">` +
 		`<script>window.__APP_CONFIG__=` + string(cfg) + `;</script>`
 	s.index = []byte(strings.Replace(string(raw), "<head>", "<head>"+inject, 1))
 }
@@ -65,6 +68,12 @@ func (s *Server) Handler() http.Handler {
 
 	// публичное
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if s.st == nil || s.st.Check(ctx) != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "database": "unavailable"})
+			return
+		}
 		writeJSON(w, 200, map[string]any{"ok": true, "time": time.Now().Format(time.RFC3339)})
 	})
 	mux.HandleFunc("POST /api/login", s.login)
@@ -283,17 +292,26 @@ func (s *Server) static(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]string{"error": "not found"})
 		return
 	}
-	if p != "" {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if p != "" && p != "index.html" {
 		full := filepath.Join(s.env.StaticDir, filepath.Clean("/"+p))
 		if strings.HasPrefix(full, s.env.StaticDir) {
 			if fi, err := os.Stat(full); err == nil && !fi.IsDir() {
-				if strings.Contains(p, "/assets/") {
+				if strings.HasPrefix(p, "assets/") {
 					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 				}
 				http.ServeFile(w, r, full)
 				return
 			}
 		}
+	}
+	if strings.HasPrefix(p, "assets/") {
+		http.NotFound(w, r)
+		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -302,6 +320,7 @@ func (s *Server) static(w http.ResponseWriter, r *http.Request) {
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(v)
 }
@@ -310,5 +329,9 @@ func clientIP(r *http.Request) string {
 	if v := r.Header.Get("X-Forwarded-For"); v != "" {
 		return strings.TrimSpace(strings.Split(v, ",")[0])
 	}
-	return strings.Split(r.RemoteAddr, ":")[0]
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }

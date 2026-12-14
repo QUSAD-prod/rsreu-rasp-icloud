@@ -70,3 +70,12 @@ func TestUIDStableAndGroupScoped(t *testing.T) {
 		t.Fatal("UID разных групп совпал")
 	}
 }
+
+func TestExplicitZeroRetriesAndHistory(t *testing.T) {
+	s := DefaultSettings()
+	s.Retries = 0
+	s.WindowBack = 0
+	if err := s.Normalize(); err != nil || s.Retries != 0 || s.WindowBack != 0 {
+		t.Fatalf("ноль заменён настройками по умолчанию: %+v %v", s, err)
+	}
+}

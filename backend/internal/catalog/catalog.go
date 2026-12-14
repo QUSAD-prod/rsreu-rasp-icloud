@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"sync"
 	"time"
@@ -45,6 +46,9 @@ func (c *Cache) Get(ctx context.Context, faculty string) (rsreu.CatalogCache, bo
 	}
 	client := rsreu.New(c.sourceURL, c.ua, 25*time.Second, 1)
 	faculties, groups, err := client.FetchCatalog(ctx, faculty)
+	if err == nil && len(groups) == 0 {
+		err = fmt.Errorf("%w: пустой список групп факультета %s", rsreu.ErrUnavailable, faculty)
+	}
 	if err != nil {
 		if raw, ok := c.st.KVGet(key); ok {
 			var cc rsreu.CatalogCache

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api, toast } from '../lib/api'
-import { Button, Card, Empty, Field, Icon, Input, Title, Toggle } from '../components/ui'
+import { Button, Card, Empty, Field, PageTitle, Input, Title, Toggle } from '../components/ui'
 
 export default function Settings() {
   const [s, setS] = useState(null)
@@ -21,18 +21,14 @@ export default function Settings() {
 
   return (
     <div className="space-y-5">
-      <Card className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-white">Настройки</h1>
-          <p className="mt-1 text-sm text-slate-400">Изменения применяются сразу, без перезапуска контейнера</p>
-        </div>
+      <PageTitle title="Настройки" sub="Изменения вступят в силу сразу после сохранения.">
         <Button variant="primary" onClick={save} disabled={busy}>{busy ? 'Сохраняю…' : 'Сохранить'}</Button>
-      </Card>
+      </PageTitle>
 
-      <div className="grid gap-5 xl:grid-cols-2">
+      <div className="settings-grid">
         <Card delay={.04}>
-          <Title sub="Единый проход по всем факультетам и группам; подписки обновляются из общей БД">Зеркало источника</Title>
-          <div className="mb-4"><Toggle checked={s.mirror_enabled} onChange={(v) => set('mirror_enabled', v)} label="ночной проход включён" /></div>
+          <Title sub="Подписки всех факультетов и групп обновляются из общей базы.">Зеркало источника</Title>
+          <div className="mb-4"><Toggle checked={s.mirror_enabled} onChange={(v) => set('mirror_enabled', v)} label="Ночная синхронизация" /></div>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Старт прохода" hint="БД пуста или отстала → полный проход, иначе только новые недели">
               <Input type="time" value={s.mirror_start} onChange={(e) => set('mirror_start', e.target.value)} />
@@ -40,11 +36,11 @@ export default function Settings() {
             <Field label="Параллельных потоков" hint="1–25; при сбое все потоки ждут 5 с и повторяют">
               <Input type="number" min="1" max="25" value={s.mirror_workers} onChange={(e) => set('mirror_workers', +e.target.value)} />
             </Field>
-            <Field label="Пауза между запросами, мс" hint="на каждый поток, вежливость к серверу вуза, 100–10000">
+            <Field label="Пауза между запросами, мс" hint="От 100 до 10 000 мс на каждый поток.">
               <Input type="number" min="100" max="10000" value={s.mirror_delay_ms} onChange={(e) => set('mirror_delay_ms', +e.target.value)} />
             </Field>
           </div>
-          <p className="mt-3 text-xs text-slate-500">
+          <p className="note">
             Недели не фиксированы: для каждой группы сервер сам обнаруживает доступные даты на сайте.
             В авто-режиме прошлые недели, уже сохранённые в БД, не переспрашиваются; кнопки ручного
             прохода на «Обзоре» позволяют запросить всё заново или только выбранный период.
@@ -52,7 +48,7 @@ export default function Settings() {
         </Card>
 
         <Card delay={.07}>
-          <Title sub="Окно календарей подписок, сеть, архив">Тонкая настройка</Title>
+          <Title sub="Период подписки, сеть и срок хранения данных.">Календарь и архив</Title>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Дней назад в календаре"><Input type="number" min="0" max="365" value={s.window_back} onChange={(e) => set('window_back', +e.target.value)} /></Field>
             <Field label="Дней вперёд в календаре"><Input type="number" min="1" max="365" value={s.window_forward} onChange={(e) => set('window_forward', +e.target.value)} /></Field>

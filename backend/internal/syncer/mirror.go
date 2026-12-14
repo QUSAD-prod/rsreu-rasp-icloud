@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"strconv"
 	"strings"
@@ -17,25 +18,28 @@ import (
 // MirrorState — прогресс прохода зеркала (все факультеты/группы).
 // Хранится в kv, в runs не пишется: иначе ночной проход съел бы весь лог.
 type MirrorState struct {
-	Running      bool   `json:"running"`
-	Interrupted  bool   `json:"interrupted,omitempty"`
-	Trigger      string `json:"trigger"`
-	Mode         string `json:"mode,omitempty"` // full | incremental | current | range
-	From         string `json:"from,omitempty"`
-	To           string `json:"to,omitempty"`
-	Workers      int    `json:"workers,omitempty"`
-	StartedAt    string `json:"started_at"`
-	FinishedAt   string `json:"finished_at,omitempty"`
-	GroupsTotal  int    `json:"groups_total"`
-	GroupsDone   int    `json:"groups_done"`
-	GroupsFailed int    `json:"groups_failed"`
-	WeeksOK      int    `json:"weeks_ok"`
-	WeeksFailed  int    `json:"weeks_failed"`
-	Added        int    `json:"added"`
-	Updated      int    `json:"updated"`
-	Removed      int    `json:"removed"`
-	Current      string `json:"current,omitempty"`
-	ETASec       int    `json:"eta_sec,omitempty"`
+	FacultiesFailed int    `json:"faculties_failed"`
+	FeedsFailed     int    `json:"feeds_failed"`
+	Message         string `json:"message,omitempty"`
+	Running         bool   `json:"running"`
+	Interrupted     bool   `json:"interrupted,omitempty"`
+	Trigger         string `json:"trigger"`
+	Mode            string `json:"mode,omitempty"` // full | incremental | current | range
+	From            string `json:"from,omitempty"`
+	To              string `json:"to,omitempty"`
+	Workers         int    `json:"workers,omitempty"`
+	StartedAt       string `json:"started_at"`
+	FinishedAt      string `json:"finished_at,omitempty"`
+	GroupsTotal     int    `json:"groups_total"`
+	GroupsDone      int    `json:"groups_done"`
+	GroupsFailed    int    `json:"groups_failed"`
+	WeeksOK         int    `json:"weeks_ok"`
+	WeeksFailed     int    `json:"weeks_failed"`
+	Added           int    `json:"added"`
+	Updated         int    `json:"updated"`
+	Removed         int    `json:"removed"`
+	Current         string `json:"current,omitempty"`
+	ETASec          int    `json:"eta_sec,omitempty"`
 }
 
 func (s *Service) MirrorState() (MirrorState, []MirrorState) {
@@ -52,7 +56,9 @@ func (s *Service) MirrorState() (MirrorState, []MirrorState) {
 
 func (s *Service) saveMirror(st MirrorState) {
 	if b, err := json.Marshal(st); err == nil {
-		s.st.KVSet("mirror:state", string(b))
+		if err := s.st.KVSet("mirror:state", string(b)); err != nil {
+			log.Printf("зеркало: статус: %v", err)
+		}
 	}
 }
 
@@ -60,16 +66,20 @@ func (s *Service) saveMirror(st MirrorState) {
 // по покрытию БД. full — все недели заново; current — только текущая и
 // будущие; range — недели, пересекающие период From..To.
 type MirrorOpts struct {
-	Mode string
-	From string
-	To   string
+	retry *mirrorRetry
+	Mode  string
+	From  string
+	To    string
 }
 
 func (s *Service) TriggerMirror(opts MirrorOpts) error {
-	if s.mirrorRunning.Load() {
+	if !s.mirrorRunning.CompareAndSwap(false, true) {
 		return ErrBusy
 	}
-	go s.MirrorPass("manual", nil, opts)
+	if !s.launch(func() { s.mirrorPass("manual", nil, opts) }) {
+		s.mirrorRunning.Store(false)
+		return ErrBusy
+	}
 	return nil
 }
 
@@ -97,6 +107,8 @@ func (s *Service) mirrorMode(now time.Time) (bool, string) {
 
 // mirrorScope — какие недели группы переспрашиваем в этом проходе.
 type mirrorScope struct {
+	only     []string
+	failed   *[]string
 	mode     string // full | incremental | current | range
 	from, to string
 }
@@ -127,6 +139,10 @@ func (s *Service) MirrorPass(trigger string, faculties []string, opts MirrorOpts
 		log.Println("зеркало: проход уже идёт, пропускаю")
 		return
 	}
+	s.mirrorPass(trigger, faculties, opts)
+}
+
+func (s *Service) mirrorPass(trigger string, faculties []string, opts MirrorOpts) {
 	defer s.mirrorRunning.Store(false)
 
 	cfg := s.st.Settings()
@@ -150,11 +166,44 @@ func (s *Service) MirrorPass(trigger string, faculties []string, opts MirrorOpts
 		StartedAt: now.Format(time.RFC3339)}
 	s.saveMirror(st)
 	log.Printf("зеркало[%s]: режим %s (%s), воркеров %d", trigger, scope.mode, reason, workers)
+	var failed []mirrorTarget
 	defer func() {
 		st.Running = false
 		st.Current = ""
 		st.ETASec = 0
 		st.FinishedAt = time.Now().In(s.env.Loc).Format(time.RFC3339)
+		complete := st.GroupsTotal > 0 && st.GroupsDone == st.GroupsTotal && st.GroupsFailed == 0 && st.WeeksFailed == 0 && st.FacultiesFailed == 0
+		if !complete {
+			if s.ctx.Err() != nil {
+				st.Interrupted = true
+			}
+			if st.Message == "" {
+				st.Message = fmt.Sprintf("Сбои: факультетов %d, групп %d, недель %d", st.FacultiesFailed, st.GroupsFailed, st.WeeksFailed)
+			}
+			attempt := 1
+			if opts.retry != nil {
+				attempt += opts.retry.Attempt
+			}
+			targets := failed
+			if st.FacultiesFailed > 0 || st.GroupsFailed+st.GroupsDone != st.GroupsTotal {
+				// Неполный каталог/остановка: оставшиеся группы неизвестны.
+				targets = nil
+			}
+			s.saveRetry(&mirrorRetry{At: time.Now().In(s.env.Loc).Add(retryDelay(attempt)).Format(time.RFC3339), Attempt: attempt, Targets: targets, Faculties: faculties, Mode: scope.mode, From: opts.From, To: opts.To})
+		} else {
+			// Ручное обновление дня/периода не отменяет отложенный ночной догон.
+			if opts.retry != nil || scope.mode == "full" || scope.mode == "incremental" {
+				s.saveRetry(nil)
+			}
+			if scope.mode != "range" && st.WeeksOK > 0 {
+				if err := s.st.KVSet("mirror:last_ok", st.FinishedAt); err != nil {
+					log.Printf("зеркало: отметка успеха: %v", err)
+				}
+			}
+		}
+		if st.FeedsFailed > 0 {
+			s.feedFailure(fmt.Sprintf("Не удалось обновить календари: %d", st.FeedsFailed))
+		}
 		s.saveMirror(st)
 		_, hist := s.MirrorState()
 		hist = append([]MirrorState{st}, hist...)
@@ -162,46 +211,68 @@ func (s *Service) MirrorPass(trigger string, faculties []string, opts MirrorOpts
 			hist = hist[:14]
 		}
 		if b, err := json.Marshal(hist); err == nil {
-			s.st.KVSet("mirror:history", string(b))
-		}
-		ok := st.GroupsTotal > 0 && st.GroupsDone == st.GroupsTotal && st.GroupsFailed == 0
-		if ok {
-			s.st.KVSet("mirror:last_ok", st.FinishedAt)
+			if err := s.st.KVSet("mirror:history", string(b)); err != nil {
+				log.Printf("зеркало: история: %v", err)
+			}
 		}
 		s.mu.Lock()
-		if ok {
+		s.state.LastCheck = st.FinishedAt
+		switch {
+		case complete:
 			s.state.SourceState = "ok"
-			s.state.LastSuccess = st.FinishedAt
-		} else {
+			if scope.mode != "range" && st.WeeksOK > 0 {
+				s.state.LastSuccess = st.FinishedAt
+			}
+		case st.WeeksOK > 0:
+			s.state.SourceState = "partial"
+		default:
 			s.state.SourceState = "down"
 		}
 		s.mu.Unlock()
-		log.Printf("зеркало[%s]: групп %d/%d (сбоев %d), недель %d (сбоев %d), +%d ~%d −%d",
+		log.Printf("зеркало[%s]: групп %d/%d (сбоев %d), недель %d (сбоев %d), +%d ~%d −%d; сбоев ICS: %d",
 			trigger, st.GroupsDone, st.GroupsTotal, st.GroupsFailed, st.WeeksOK, st.WeeksFailed,
-			st.Added, st.Updated, st.Removed)
+			st.Added, st.Updated, st.Removed, st.FeedsFailed)
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Hour)
+	ctx, cancel := context.WithTimeout(s.ctx, 12*time.Hour)
 	defer cancel()
-
-	if faculties == nil {
-		ids, err := fetchRetry(ctx, s, func() ([]string, error) { return s.cat.RefreshAll(ctx) })
-		if err != nil {
-			log.Printf("зеркало: каталог недоступен: %v", err)
-			return
+	var groups []mirrorTarget
+	if opts.retry != nil && len(opts.retry.Targets) > 0 {
+		groups = opts.retry.Targets
+	} else {
+		ids := faculties
+		if ids == nil {
+			for _, f := range s.cat.Faculties() {
+				ids = append(ids, strconv.Itoa(f.Value))
+			}
 		}
-		faculties = ids
-	}
-	type grp struct{ faculty, id, label string }
-	groups := []grp{}
-	for _, f := range faculties {
-		c, _, err := s.cat.Get(ctx, f)
-		if err != nil {
-			log.Printf("зеркало: факультет %s: %v", f, err)
-			continue
-		}
-		for _, g := range c.Groups {
-			groups = append(groups, grp{f, strconv.Itoa(g.Value), g.Label})
+		seen := make(map[string]bool)
+		for _, f := range ids {
+			if ctx.Err() != nil {
+				st.FacultiesFailed++
+				break
+			}
+			var stale bool
+			c, err := fetchRetry(ctx, s, func() (rsreu.CatalogCache, error) {
+				cc, old, err := s.cat.Get(ctx, f)
+				stale = old
+				return cc, err
+			})
+			if err != nil || stale {
+				st.FacultiesFailed++
+				log.Printf("зеркало: факультет %s: устаревший каталог=%v, ошибка=%v", f, stale, err)
+				if err != nil {
+					continue
+				}
+			}
+			for _, g := range c.Groups {
+				id := strconv.Itoa(g.Value)
+				key := feedKey(f, id)
+				if !seen[key] {
+					groups = append(groups, mirrorTarget{Faculty: f, Group: id, Label: g.Label})
+					seen[key] = true
+				}
+			}
 		}
 	}
 	st.GroupsTotal = len(groups)
@@ -227,7 +298,7 @@ func (s *Service) MirrorPass(trigger string, faculties []string, opts MirrorOpts
 		st.Current = strings.Join(parts, ", ")
 	}
 
-	jobs := make(chan grp)
+	jobs := make(chan mirrorTarget)
 	go func() {
 		defer close(jobs)
 		for _, g := range groups {
@@ -249,18 +320,26 @@ func (s *Service) MirrorPass(trigger string, faculties []string, opts MirrorOpts
 					return
 				}
 				mu.Lock()
-				current[w] = g.label + " (id: " + g.id + ")"
+				current[w] = g.Label + " (id: " + g.Group + ")"
 				setCurrent()
 				s.saveMirror(st)
 				mu.Unlock()
 
-				a, u, d, wok, wfail, ok := s.mirrorGroup(ctx, client, g.faculty, g.id, delay, scope)
+				work := scope
+				var failedWeeks []string
+				work.only = g.Weeks
+				work.failed = &failedWeeks
+				a, u, d, wok, wfail, ok := s.mirrorGroup(ctx, client, g.Faculty, g.Group, delay, work)
+				if len(failedWeeks) > 0 {
+					g.Weeks = failedWeeks
+				}
 
 				mu.Lock()
 				delete(current, w)
-				if ok {
+				if ok && wfail == 0 {
 					st.GroupsDone++
 				} else {
+					failed = append(failed, g)
 					st.GroupsFailed++
 				}
 				st.WeeksOK += wok
@@ -281,11 +360,45 @@ func (s *Service) MirrorPass(trigger string, faculties []string, opts MirrorOpts
 	wg.Wait()
 
 	// фиды подписок пересобираем из обновлённой БД
-	if subs, err := s.st.Subscriptions(); err == nil {
-		for _, sub := range subs {
-			if err := s.rebuildICS(cfg, sub); err != nil {
-				log.Printf("зеркало: ICS %s: %v", sub.Group, err)
+	if ctx.Err() != nil {
+		st.FeedsFailed++
+		return
+	}
+	subs, err := s.st.Subscriptions()
+	if err != nil {
+		st.FeedsFailed++
+		log.Printf("зеркало: подписки: %v", err)
+		return
+	}
+	targets := make(map[string]bool, len(groups))
+	for _, g := range groups {
+		targets[feedKey(g.Faculty, g.Group)] = true
+	}
+	for _, g := range failed {
+		targets[feedKey(g.Faculty, g.Group)] = false
+	}
+	for _, sub := range subs {
+		success, requested := targets[feedKey(sub.Faculty, sub.Group)]
+		if !requested {
+			continue
+		}
+		if ctx.Err() != nil {
+			st.FeedsFailed++
+			return
+		}
+		var err error
+		if success {
+			err = s.publish(cfg, sub)
+		} else {
+			// Сохраняем изменения удачных недель, но не отмечаем всю группу обновлённой.
+			err = s.rebuildICS(cfg, sub)
+			if errors.Is(err, errNoCoverage) {
+				continue
 			}
+		}
+		if err != nil {
+			st.FeedsFailed++
+			log.Printf("зеркало: ICS %s: %v", sub.Group, err)
 		}
 	}
 }
@@ -301,7 +414,7 @@ func (s *Service) mirrorGroup(ctx context.Context, client *rsreu.Client, faculty
 	first := true
 	pace := func() {
 		if !first {
-			time.Sleep(delay)
+			_ = wait(ctx, delay)
 		}
 		first = false
 	}
@@ -313,65 +426,66 @@ func (s *Service) mirrorGroup(ctx context.Context, client *rsreu.Client, faculty
 		log.Printf("зеркало: группа %s: %v", group, err)
 		return 0, 0, 0, 0, 0, false
 	}
-	weeks := rsreu.ParseWeeks(page)
+	weeks, selected := rsreu.WeekSelection(page)
 	if len(weeks) == 0 {
 		log.Printf("зеркало: группа %s: нет доступных дат", group)
 		return 0, 0, 0, 0, 0, false
 	}
 	curMonday := rsreu.MondayOf(time.Now().In(s.env.Loc)).Format(model.DateFormat)
+	if selected == "" {
+		selected = curMonday
+	}
 	var covered map[string]bool
 	if scope.mode == "incremental" {
 		covered = s.st.CoveredWeeks(faculty, group)
 	}
 
-	type result struct {
-		wk  rsreu.Week
-		err error
+	if len(scope.only) > 0 {
+		// Граница воскресенья не должна превратить сбойную дату в "уже покрытую".
+		weeks = scope.only
 	}
-	results := make([]result, 0, len(weeks))
 	for _, w := range weeks {
-		ws, err := time.ParseInLocation(model.DateFormat, w, s.env.Loc)
-		if err != nil {
+		if len(scope.only) == 0 && !scope.want(w, curMonday, covered, s.env.Loc) {
 			continue
 		}
-		if !scope.want(w, curMonday, covered, s.env.Loc) {
+		ws, parseErr := time.ParseInLocation(model.DateFormat, w, s.env.Loc)
+		if parseErr != nil {
+			weeksFailed++
 			continue
 		}
-		if w == curMonday {
-			// первая страница уже содержит текущую неделю — не ходим повторно
-			wk, perr := rsreu.ParseWeek(page, ws, s.env.Loc)
-			if errors.Is(perr, rsreu.ErrNoTable) {
-				wk, perr = rsreu.Week{Start: ws, End: ws.AddDate(0, 0, 6)}, nil
+		var wk rsreu.Week
+		var err error
+		if w == selected {
+			wk, err = rsreu.ParseWeek(page, ws, s.env.Loc)
+			if errors.Is(err, rsreu.ErrNoTable) {
+				wk, err = rsreu.Week{Start: ws, End: ws.AddDate(0, 0, 6), MissingTable: true}, nil
 			}
-			results = append(results, result{wk, perr})
-			continue
+		} else {
+			wk, err = fetchRetry(ctx, s, func() (rsreu.Week, error) {
+				pace()
+				return client.FetchWeek(ctx, faculty, group, ws, s.env.Loc)
+			})
 		}
-		wk, ferr := fetchRetry(ctx, s, func() (rsreu.Week, error) {
-			pace()
-			return client.FetchWeek(ctx, faculty, group, ws, s.env.Loc)
-		})
-		results = append(results, result{wk, ferr})
+		// Сохраняем каждую подтверждённую неделю сразу. Отмена запроса
+		// не отбрасывает уже обработанную часть семестра.
+		if err == nil {
+			var a, u, d int
+			a, u, d, err = s.st.ReplaceSourceWeek(wk.Lessons, faculty, group, w, wk.End.Format(model.DateFormat), wk.MissingTable)
+			if err == nil {
+				added += a
+				updated += u
+				removed += d
+				weeksOK++
+				continue
+			}
+		}
+		if scope.failed != nil {
+			*scope.failed = append(*scope.failed, w)
+		}
+		weeksFailed++
+		log.Printf("зеркало: группа %s, неделя %s: %v", group, w, err)
 	}
-
-	for _, r := range results {
-		if r.err != nil {
-			weeksFailed++
-			continue
-		}
-		weeksOK++
-		a, u, d, err := s.st.ReplaceWeek(r.wk.Lessons, faculty, group,
-			r.wk.Start.Format(model.DateFormat), r.wk.End.Format(model.DateFormat))
-		if err != nil {
-			log.Printf("зеркало: БД %s: %v", group, err)
-			weeksOK--
-			weeksFailed++
-			continue
-		}
-		added += a
-		updated += u
-		removed += d
-	}
-	return added, updated, removed, weeksOK, weeksFailed, true
+	return added, updated, removed, weeksOK, weeksFailed, weeksFailed == 0
 }
 
 // ─────────── общий гейт ошибок ───────────

@@ -49,9 +49,20 @@ func New(baseURL, ua string, timeout time.Duration, retries int) *Client {
 }
 
 type Week struct {
-	Start   time.Time
-	End     time.Time
-	Lessons []model.Lesson
+	Start        time.Time
+	End          time.Time
+	Lessons      []model.Lesson
+	MissingTable bool // страница вуза есть, самой сетки занятий нет
+}
+
+// Не передавать парсеру усечённый HTTP-ответ как полную замену недели.
+func readPage(body io.Reader) ([]byte, error) {
+	const limit = 8 << 20
+	b, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if len(b) > limit {
+		return nil, fmt.Errorf("%w: страница больше 8 МиБ", ErrUnavailable)
+	}
+	return b, err
 }
 
 func (c *Client) FetchWeek(ctx context.Context, faculty, group string, weekStart time.Time, loc *time.Location) (Week, error) {
@@ -82,7 +93,7 @@ func (c *Client) FetchWeek(ctx context.Context, faculty, group string, weekStart
 			lastErr = err
 			continue
 		}
-		b, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		b, err := readPage(resp.Body)
 		resp.Body.Close()
 		if err != nil {
 			lastErr = err
@@ -104,7 +115,7 @@ func (c *Client) FetchWeek(ctx context.Context, faculty, group string, weekStart
 	}
 	w, err := ParseWeek(body, weekStart, loc)
 	if errors.Is(err, ErrNoTable) {
-		return Week{Start: weekStart, End: weekStart.AddDate(0, 0, 6)}, nil
+		return Week{Start: weekStart, End: weekStart.AddDate(0, 0, 6), MissingTable: true}, nil
 	}
 	return w, err
 }
@@ -134,7 +145,7 @@ func (c *Client) FetchGroupPage(ctx context.Context, faculty, group string) (str
 			lastErr = err
 			continue
 		}
-		b, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		b, err := readPage(resp.Body)
 		resp.Body.Close()
 		if err != nil {
 			lastErr = err
@@ -156,21 +167,34 @@ func (c *Client) FetchGroupPage(ctx context.Context, faculty, group string) (str
 // ParseWeeks — доступные недели группы из select[name=date] (ISO-понедельники).
 // Диапазон у каждой группы/семестра свой, фиксированного числа недель нет.
 func ParseWeeks(htmlStr string) []string {
+	weeks, _ := WeekSelection(htmlStr)
+	return weeks
+}
+
+// Страница без date иногда показывает не календарную неделю сервера.
+// Повторные option не должны порождать два коммита одной и той же недели.
+func WeekSelection(htmlStr string) (out []string, selected string) {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(htmlStr))
 	if err != nil {
-		return nil
+		return nil, ""
 	}
-	out := []string{}
+	seen := map[string]bool{}
 	doc.Find(`select[name="date"] option`).Each(func(_ int, o *goquery.Selection) {
 		v, ok := o.Attr("value")
 		if !ok || v == "" {
 			return
 		}
-		if _, err := time.Parse(model.DateFormat, v); err == nil {
-			out = append(out, v)
+		if d, err := time.Parse(model.DateFormat, v); err == nil && d.Weekday() == time.Monday {
+			if _, ok := o.Attr("selected"); ok {
+				selected = v
+			}
+			if !seen[v] {
+				out = append(out, v)
+				seen[v] = true
+			}
 		}
 	})
-	return out
+	return out, selected
 }
 
 // ─────────── парсинг ───────────
@@ -196,6 +220,10 @@ func ParseWeek(htmlStr string, weekStart time.Time, loc *time.Location) (Week, e
 		return Week{}, fmt.Errorf("%w: %v", ErrUnavailable, err)
 	}
 
+	selected, _ := doc.Find(`select[name="date"] option[selected]`).Attr("value")
+	if selected != "" && selected != weekStart.Format(model.DateFormat) {
+		return Week{}, fmt.Errorf("%w: вместо %s выбрана неделя %s", ErrUnavailable, weekStart.Format(model.DateFormat), selected)
+	}
 	// выбираем таблицу, где в первом столбце больше всего «времён»
 	var table *goquery.Selection
 	best := 0
@@ -221,9 +249,15 @@ func ParseWeek(htmlStr string, weekStart time.Time, loc *time.Location) (Week, e
 		return Week{}, fmt.Errorf("%w: таблица расписания не найдена", ErrUnavailable)
 	}
 
+	if !strings.Contains(strings.ToLower(htmlStr), "</table>") {
+		return Week{}, fmt.Errorf("%w: таблица оборвана", ErrUnavailable)
+	}
 	rows := table.Find("tr")
 	header := rows.First().ChildrenFiltered("td,th")
 	n := header.Length()
+	if n < 2 || n > 8 {
+		return Week{}, fmt.Errorf("%w: неверная шапка расписания", ErrUnavailable)
+	}
 	dates := make([]time.Time, 0, n)
 	header.Each(func(i int, c *goquery.Selection) {
 		if i == 0 {
@@ -233,16 +267,29 @@ func ParseWeek(htmlStr string, weekStart time.Time, loc *time.Location) (Week, e
 	})
 
 	w := Week{Start: weekStart, End: weekStart.AddDate(0, 0, 6)}
+	for i, d := range dates {
+		if d.Before(w.Start) || d.After(w.End) || (i > 0 && !d.After(dates[i-1])) {
+			return Week{}, fmt.Errorf("%w: неверные даты в шапке недели", ErrUnavailable)
+		}
+	}
+	var malformed bool
 	rows.Each(func(_ int, r *goquery.Selection) {
 		cells := r.ChildrenFiltered("td,th")
-		if cells.Length() < 2 {
+		tt := timeRe.FindAllString(nodeText(cells.First()), 2)
+		if len(tt) == 0 {
 			return
 		}
-		tt := timeRe.FindAllString(nodeText(cells.First()), 2)
-		if len(tt) < 2 {
+		if len(tt) != 2 || cells.Length() != n {
+			malformed = true
 			return
 		}
 		start, end := normTime(tt[0]), normTime(tt[1])
+		_, a := time.Parse("15:04", start)
+		_, b := time.Parse("15:04", end)
+		if a != nil || b != nil || start >= end {
+			malformed = true
+			return
+		}
 		cells.Each(func(i int, c *goquery.Selection) {
 			if i == 0 || i-1 >= len(dates) {
 				return
@@ -250,6 +297,9 @@ func ParseWeek(htmlStr string, weekStart time.Time, loc *time.Location) (Week, e
 			w.Lessons = append(w.Lessons, parseCell(nodeText(c), dates[i-1].Format(model.DateFormat), start, end)...)
 		})
 	})
+	if malformed {
+		return Week{}, fmt.Errorf("%w: неполная строка или некорректное время", ErrUnavailable)
+	}
 	return w, nil
 }
 
@@ -271,9 +321,7 @@ func headerDate(text string, weekStart time.Time, col int, loc *time.Location) t
 					best, bestDiff = d, diff
 				}
 			}
-			if bestDiff < 40 {
-				return best
-			}
+			return best
 		}
 	}
 	return weekStart.AddDate(0, 0, col) // fallback: колонка = день недели

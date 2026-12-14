@@ -112,7 +112,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
-	if created {
+	if created || sub.LastSyncAt == "" {
 		s.svc.TriggerGroup(sub)
 	}
 	url, webcal := s.subFeedURL(sub)

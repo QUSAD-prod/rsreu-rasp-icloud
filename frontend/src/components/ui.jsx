@@ -1,31 +1,44 @@
 import { motion } from 'framer-motion'
 
-export const cx = (...a) => a.filter(Boolean).join(' ')
+const cx = (...a) => a.filter(Boolean).join(' ')
 
 export const Card = ({ className = '', delay = 0, children, ...rest }) => (
   <motion.div
-    initial={{ opacity: 0, y: 14 }} animate={{ opacity: 1, y: 0 }}
-    transition={{ duration: .4, delay, ease: [.22, 1, .36, 1] }}
-    className={cx('glass p-5 sm:p-6', className)} {...rest}
+    initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }}
+    transition={{ duration: .25, delay: delay / 2, ease: [.22, 1, .36, 1] }}
+    className={cx('panel', className)} {...rest}
   >{children}</motion.div>
 )
 
+export const PageTitle = ({ title, sub, children, status }) => (
+  <div className="page-title">
+    <div className="min-w-0">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <h1>{title}</h1>
+        {status}
+      </div>
+      {sub && <p>{sub}</p>}
+    </div>
+    {children && <div className="title-actions">{children}</div>}
+  </div>
+)
+
 export const Title = ({ children, sub }) => (
-  <div className="mb-5">
-    <h2 className="text-lg font-semibold tracking-tight text-white">{children}</h2>
-    {sub && <p className="mt-1 text-sm text-slate-400">{sub}</p>}
+  <div className="block-title">
+    <h2>{children}</h2>
+    {sub && <p>{sub}</p>}
   </div>
 )
 
 export const Button = ({ variant = 'ghost', className = '', ...p }) => (
-  <button className={cx(`btn-${variant}`, className)} {...p} />
+  <button className={cx('btn-' + variant, className)} {...p} />
 )
 
 export const Field = ({ label, hint, children }) => (
-  <label className="block">
+  <label className="block min-w-0">
     <span className="label">{label}</span>
     {children}
-    {hint && <span className="mt-1.5 block text-xs text-slate-500">{hint}</span>}
+    {hint && <span className="field-note">{hint}</span>}
   </label>
 )
 
@@ -33,46 +46,39 @@ export const Input = (p) => <input {...p} className={cx('input', p.className)} /
 export const Select = (p) => <select {...p} className={cx('input', p.className)} />
 
 export const Toggle = ({ checked, onChange, label }) => (
-  <button type="button" onClick={() => onChange(!checked)}
-    className="flex items-center gap-3 text-sm text-slate-200">
-    <span className={cx('relative h-6 w-11 rounded-full border transition',
-      checked ? 'border-accent/60 bg-accent/40' : 'border-white/15 bg-white/10')}>
-      <span className={cx('absolute top-0.5 rounded-full bg-white transition-all',
-        checked ? 'left-[22px]' : 'left-0.5')} style={{ height: 18, width: 18 }} />
-    </span>
+  <button type="button" role="switch" aria-checked={checked} onClick={() => onChange(!checked)} className="switch">
+    <span aria-hidden="true" />
     {label}
   </button>
 )
 
-export const Badge = ({ tone = 'slate', children }) => {
-  const tones = {
-    ok: 'border-emerald-400/30 bg-emerald-400/15 text-emerald-200',
-    warn: 'border-amber-400/30 bg-amber-400/15 text-amber-200',
-    bad: 'border-rose-400/30 bg-rose-400/15 text-rose-200',
-    info: 'border-sky-400/30 bg-sky-400/15 text-sky-200',
-    slate: 'border-white/15 bg-white/10 text-slate-200',
-  }
-  return <span className={cx('badge whitespace-nowrap', tones[tone])}>{children}</span>
-}
+export const Badge = ({ tone = 'slate', children }) => (
+  <span className="badge" data-tone={tone}>{children}</span>
+)
 
 export const Spinner = ({ className = '' }) => (
-  <span className={cx('inline-block h-4 w-4 animate-spin rounded-full border-2 border-white/30 border-t-white', className)} />
+  <span role="status" aria-label="Загрузка" className={cx('spinner', className)} />
 )
 
 export const Stat = ({ label, value, hint, delay = 0 }) => (
-  <Card delay={delay} className="!p-5">
-    <div className="text-xs uppercase tracking-wider text-slate-400">{label}</div>
-    <div className="mt-2 text-3xl font-semibold tracking-tight text-white">{value}</div>
-    {hint && <div className="mt-1 text-xs text-slate-500">{hint}</div>}
+  <Card delay={delay} className="stat">
+    <div className="stat-label">{label}</div>
+    <div className="stat-number">{value}</div>
+    {hint && <div className="field-note">{hint}</div>}
   </Card>
 )
 
 export const Empty = ({ children }) => (
-  <div className="py-12 text-center text-sm text-slate-400">{children}</div>
+  <div className="empty" role="status">{children}</div>
 )
 
 export const Icon = ({ name, className = 'h-4 w-4' }) => {
   const paths = {
+    out: 'M6 18 18 6M6 6h12v12',
+    arrow: 'M4 12h16m-7-7 7 7-7 7',
+    sun: 'M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42m0-14.14-1.42 1.42M6.35 17.65l-1.42 1.42M12 7.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 1 1 0-9',
+    moon: 'M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z',
+    check: 'm4 12 5 5L20 6',
     refresh: 'M4 4v5h5M20 20v-5h-5M20 9A8 8 0 0 0 6 5.3L4 7m0 8a8 8 0 0 0 14 3.7l2-1.7',
     copy: 'M9 9h10v10H9zM5 15V5h10',
     download: 'M12 3v12m0 0 4-4m-4 4-4-4M4 21h16',
@@ -86,7 +92,7 @@ export const Icon = ({ name, className = 'h-4 w-4' }) => {
     link: 'M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7',
   }
   return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
+    <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
       strokeLinecap="round" strokeLinejoin="round" className={className}>
       <path d={paths[name] || ''} />
     </svg>

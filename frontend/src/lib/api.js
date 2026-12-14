@@ -10,9 +10,15 @@ export async function api(path, { method = 'GET', body, signal } = {}) {
     headers: body ? { 'Content-Type': 'application/json' } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   })
-  const text = await res.text()
-  const data = text ? JSON.parse(text) : null
-  if (!res.ok) throw new ApiError(data?.error || `HTTP ${res.status}`, res.status)
+  const isJson = res.headers.get('Content-Type')?.includes('application/json')
+  const data = isJson ? await res.json() : null
+  if (!res.ok) {
+    if (res.status === 401 && path !== '/api/login') {
+      window.dispatchEvent(new Event('app:session-expired'))
+    }
+    throw new ApiError(data?.error || `Ошибка сервера (HTTP ${res.status})`, res.status)
+  }
+  if (!isJson && res.status !== 204) throw new ApiError('Сервер вернул неожиданный ответ', res.status)
   return data
 }
 
@@ -24,7 +30,7 @@ export function toast(message, kind = 'ok') {
 }
 
 export const fmtDT = (iso) => iso
-  ? new Date(iso).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
+  ? new Date(iso).toLocaleString('ru-RU', { timeZone: cfg.timezone, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
   : '—'
 
 export const fmtDate = (d) => new Date(d + 'T00:00:00').toLocaleDateString('ru-RU',

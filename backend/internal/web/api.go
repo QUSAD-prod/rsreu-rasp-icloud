@@ -1,11 +1,15 @@
 package web
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -97,8 +101,7 @@ func parseFilter(r *http.Request) store.Filter {
 	}
 }
 
-func (s *Server) enrichLabels(items []model.Event) {
-	labels := s.st.GroupLabels()
+func enrichLabels(items []model.Event, labels map[string]string) {
 	for i := range items {
 		if len(items[i].Groups) > 0 {
 			for j := range items[i].Groups {
@@ -141,7 +144,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
-	s.enrichLabels(items)
+	enrichLabels(items, s.st.GroupLabels())
 	writeJSON(w, 200, map[string]any{"items": items, "total": total, "limit": f.Limit, "offset": f.Offset})
 }
 
@@ -153,8 +156,9 @@ func (s *Server) calendar(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": err.Error()})
 		return
 	}
+	labels := s.st.GroupLabels()
 	for i := range days {
-		s.enrichLabels(days[i].Items)
+		enrichLabels(days[i].Items, labels)
 	}
 	writeJSON(w, 200, map[string]any{"days": days, "total": total})
 }
@@ -179,14 +183,19 @@ func (s *Server) exportCSV(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="rsreu-archive.csv"`)
 	w.Write([]byte{0xEF, 0xBB, 0xBF}) // BOM для Excel
+	labels := s.st.GroupLabels()
 	cw := csv.NewWriter(w)
 	cw.Write([]string{"Дата", "Начало", "Конец", "Тип", "Предмет", "Подгруппа", "Преподаватель", "Аудитория", "Группа", "Актуально", "Удалено"})
 	for {
 		items, _, err := s.st.Events(f)
-		if err != nil || len(items) == 0 {
+		if err != nil {
+			log.Printf("CSV: %v", err)
 			break
 		}
-		s.enrichLabels(items)
+		if len(items) == 0 {
+			break
+		}
+		enrichLabels(items, labels)
 		for _, e := range items {
 			active := "да"
 			if !e.Active {
@@ -251,31 +260,31 @@ func (s *Server) feed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := strings.TrimSuffix(name, ".ics")
-	sub, ok := s.st.SubscriptionByToken(token)
-	if !ok {
+	sub, err := s.st.LookupSubscription(token)
+	if errors.Is(err, sql.ErrNoRows) {
 		http.NotFound(w, r) // не раскрываем существование фида
 		return
 	}
-	path, tag := s.svc.ICSFor(sub.Faculty, sub.Group)
-	data, err := os.ReadFile(path)
+	unavailable := func() {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "календарь временно недоступен", http.StatusServiceUnavailable)
+	}
 	if err != nil {
-		// отдаём пустой валидный календарь, чтобы подписка не ломалась
-		w.Header().Set("Content-Type", "text/calendar; charset=utf-8")
-		w.Write([]byte("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//rsreu-schedule//RU\r\nEND:VCALENDAR\r\n"))
+		log.Printf("ICS: поиск подписки: %v", err)
+		unavailable()
 		return
 	}
+	data, err := s.svc.ReadFeed(sub)
+	if err != nil {
+		log.Printf("ICS: %v", err)
+		unavailable()
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-cache")
 	w.Header().Set("Content-Type", "text/calendar; charset=utf-8")
 	w.Header().Set("Content-Disposition", `inline; filename="rsreu.ics"`)
-	w.Header().Set("Cache-Control", "public, max-age=300")
-	if tag != "" {
-		w.Header().Set("ETag", tag)
-	}
-	if fi, err := os.Stat(path); err == nil {
-		w.Header().Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
-	}
-	if match := r.Header.Get("If-None-Match"); tag != "" && match != "" && strings.Contains(match, tag) {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	w.Write(data)
+	tag := sha256.Sum256(data)
+	w.Header().Set("ETag", fmt.Sprintf(`"%x"`, tag))
+	http.ServeContent(w, r, "rsreu.ics", time.Time{}, bytes.NewReader(data))
 }

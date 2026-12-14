@@ -45,7 +45,7 @@ func TestRunRebuildsFromDBWithoutSource(t *testing.T) {
 
 	s.Run("manual")
 
-	data, err := os.ReadFile(s.feedPath(sub.Faculty, sub.Group))
+	data, err := os.ReadFile(s.FeedPath(sub.Faculty, sub.Group))
 	if err != nil {
 		t.Fatalf("фид не создан: %v", err)
 	}
@@ -86,14 +86,8 @@ func TestTriggerGroupFromCoverage(t *testing.T) {
 	s := New(env, st, catalog.New(st, ts.URL, "test"))
 
 	s.TriggerGroup(sub)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(s.feedPath(sub.Faculty, sub.Group)); err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	data, err := os.ReadFile(s.feedPath(sub.Faculty, sub.Group))
+	waitRegistration(t, s)
+	data, err := os.ReadFile(s.FeedPath(sub.Faculty, sub.Group))
 	if err != nil || !strings.Contains(string(data), "Физика") {
 		t.Fatalf("фид не пересобран из БД: %v", err)
 	}
@@ -125,21 +119,28 @@ func TestTriggerGroupFetchesUncovered(t *testing.T) {
 	s := New(env, st, catalog.New(st, ts.URL, "test"))
 
 	s.TriggerGroup(sub)
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, total, _ := st.Events(store.Filter{Faculty: "4", Group: "882"}); total == 23 {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	waitRegistration(t, s)
 	if _, total, _ := st.Events(store.Filter{Faculty: "4", Group: "882"}); total != 23 {
 		t.Fatalf("событий %d, хочу 23", total)
 	}
-	if _, err := os.Stat(s.feedPath(sub.Faculty, sub.Group)); err != nil {
+	if _, err := os.Stat(s.FeedPath(sub.Faculty, sub.Group)); err != nil {
 		t.Fatalf("фид не создан: %v", err)
 	}
 	runs, _ := st.Runs(1)
 	if len(runs) != 1 || runs[0].Trigger != "register" || runs[0].Status != "success" {
 		t.Fatalf("runs: %+v", runs)
+	}
+}
+
+// Первая записанная неделя больше не означает, что фид и журнал уже готовы.
+func waitRegistration(t *testing.T, s *Service) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { s.jobs.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		s.Stop()
+		t.Fatal("не завершена фоновая регистрация")
 	}
 }

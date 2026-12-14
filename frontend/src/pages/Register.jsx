@@ -1,11 +1,15 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Link } from 'react-router-dom'
-import { motion } from 'framer-motion'
+import { PublicPage } from '../components/Shell'
 import { api, toast } from '../lib/api'
-import { Button, Card, Empty, Field, Icon, Input, Select, Spinner } from '../components/ui'
+import { Button, Card, Empty, Field, Icon, Input, Select, Spinner, Title } from '../components/ui'
 
 export default function Register() {
   const [faculties, setFaculties] = useState([])
+  const [catalogError, setCatalogError] = useState('')
+  const [catalogBusy, setCatalogBusy] = useState(true)
+  const [retry, setRetry] = useState(0)
+  const [groupsError, setGroupsError] = useState('')
+  const [groupRetry, setGroupRetry] = useState(0)
   const [faculty, setFaculty] = useState('')
   const [groups, setGroups] = useState([])
   const [loadingGroups, setLoadingGroups] = useState(false)
@@ -17,18 +21,42 @@ export default function Register() {
   })
 
   useEffect(() => {
-    api('/api/catalog').then((d) => setFaculties(d.faculties || [])).catch((e) => toast(e.message, 'bad'))
-  }, [])
+    const controller = new AbortController()
+    setCatalogError('')
+    setCatalogBusy(true)
+    api('/api/catalog', { signal: controller.signal })
+      .then((d) => {
+        if (controller.signal.aborted) return
+        setFaculties(d.faculties || [])
+        if (!d.faculties?.length) setCatalogError('В каталоге пока нет факультетов.')
+      })
+      .catch(() => { if (!controller.signal.aborted) setCatalogError('Не удалось загрузить факультеты.') })
+      .finally(() => { if (!controller.signal.aborted) setCatalogBusy(false) })
+    return () => controller.abort()
+  }, [retry])
 
-  const pickFaculty = async (f) => {
-    setFaculty(f); setGroup(null); setGroups([]); setQ('')
-    if (!f) return
+  useEffect(() => {
+    if (!faculty) return
+    setGroupsError('')
     setLoadingGroups(true)
-    try {
-      const d = await api('/api/catalog?faculty=' + f)
-      setGroups(d.groups || [])
-      if (d.stale) toast('Каталог из кэша — сайт вуза сейчас недоступен', 'warn')
-    } catch (e) { toast(e.message, 'bad') } finally { setLoadingGroups(false) }
+    const controller = new AbortController()
+    api('/api/catalog?faculty=' + faculty, { signal: controller.signal })
+      .then((data) => {
+        if (controller.signal.aborted) return
+        setGroups(data.groups || [])
+        if (data.stale) toast('Показан сохранённый каталог. Сайт вуза временно недоступен.', 'warn')
+      })
+      .catch(() => { if (!controller.signal.aborted) setGroupsError('Не удалось загрузить группы.') })
+      .finally(() => { if (!controller.signal.aborted) setLoadingGroups(false) })
+    return () => controller.abort()
+  }, [faculty, groupRetry])
+
+  const pickFaculty = (value) => {
+    setFaculty(value)
+    setGroup(null)
+    setGroups([])
+    setQ('')
+    setLoadingGroups(Boolean(value))
   }
 
   const filtered = useMemo(() => {
@@ -42,7 +70,7 @@ export default function Register() {
     try {
       const r = await api('/api/register', { method: 'POST', body: { faculty, group: String(group.value) } })
       setResult(r)
-      localStorage.setItem('rsreu_join', JSON.stringify(r))
+      try { localStorage.setItem('rsreu_join', JSON.stringify(r)) } catch { /* Ссылка доступна до закрытия страницы. */ }
       toast(r.created ? 'Группа добавлена, расписание загружается…' : 'Эта группа уже зарегистрирована — вот её ссылка')
     } catch (e) { toast(e.message, 'bad') } finally { setBusy(false) }
   }
@@ -52,80 +80,75 @@ export default function Register() {
     catch { toast('Не удалось скопировать', 'bad') }
   }
 
-  const reset = () => { setResult(null); localStorage.removeItem('rsreu_join') }
+  const reset = () => {
+    setResult(null)
+    pickFaculty('')
+    try { localStorage.removeItem('rsreu_join') } catch { /* Хранилище недоступно. */ }
+  }
 
   return (
-    <div className="grid min-h-screen place-items-center p-6">
-      <div className="bg-stage"><div className="blob b1" /><div className="blob b2" /><div className="blob b3" /></div>
-      <div className="noise" />
-      <motion.div initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: .5, ease: [.22, 1, .36, 1] }}
-        className="w-full max-w-lg space-y-5">
-        <Card>
-          <div className="mb-6 flex items-center gap-4">
-            <div className="grid h-14 w-14 shrink-0 place-items-center rounded-3xl bg-gradient-to-br from-accent to-accent-soft text-2xl shadow-glow">📅</div>
-            <div>
-              <h1 className="text-xl font-semibold tracking-tight text-white">Расписание РГРТУ в Apple Calendar</h1>
-              <p className="mt-0.5 text-sm text-slate-400">Выбери свою группу — получишь ссылку на календарь</p>
-            </div>
-          </div>
-
-          <Field label="Факультет">
-            <Select value={faculty} onChange={(e) => pickFaculty(e.target.value)}>
-              <option value="">— выбери факультет —</option>
-              {faculties.map((f) => <option key={f.value} value={f.value}>{f.label}</option>)}
-            </Select>
-          </Field>
-
-          {faculty && (
-            <div className="mt-4">
-              <Field label="Номер группы">
-                <Input placeholder="например 447" value={q} onChange={(e) => { setQ(e.target.value); setGroup(null) }} />
-              </Field>
-              <div className="mt-3 max-h-56 space-y-1 overflow-auto rounded-2xl border border-white/10 bg-white/[.04] p-2">
-                {loadingGroups ? (
-                  <div className="grid place-items-center py-8"><Spinner /></div>
-                ) : filtered.length === 0 ? (
-                  <Empty>Группы не найдены</Empty>
-                ) : filtered.map((g) => (
-                  <button key={g.value} onClick={() => { setGroup(g); setQ(g.label) }}
-                    className={`w-full rounded-xl px-3 py-2 text-left text-sm transition ${
-                      group?.value === g.value ? 'bg-accent/25 text-white shadow-glow' : 'text-slate-200 hover:bg-white/10'}`}>
-                    {g.label}
-                  </button>
-                ))}
+    <PublicPage>
+      {!result ? (
+        <Card className="join-panel">
+          <Title sub="Выбери факультет, затем найди номер в списке.">Календарь группы</Title>
+          <div className="space-y-4">
+            <Field label="Факультет">
+              <Select value={faculty} onChange={(e) => pickFaculty(e.target.value)} disabled={busy || catalogBusy}>
+                <option value="">{catalogBusy ? 'Загрузка…' : 'Выбери факультет'}</option>
+                {faculties.map((f) => <option key={f.value} value={f.value}>{f.label}</option>)}
+              </Select>
+            </Field>
+            {catalogError ? (
+              <div role="alert" className="inline-error">
+                <p>{catalogError}</p>
+                <Button onClick={() => setRetry((x) => x + 1)}><Icon name="refresh" /> Повторить</Button>
               </div>
-              <Button variant="primary" className="mt-4 w-full" disabled={!group || busy} onClick={submit}>
-                {busy ? 'Получаю ссылку…' : group ? `Получить календарь группы ${group.label}` : 'Выбери группу из списка'}
-              </Button>
+            ) : (
+              <Field label="Номер группы">
+                <Input type="search" autoComplete="off" disabled={!faculty || busy}
+                  placeholder="Например, 447" value={q}
+                  onChange={(e) => { setQ(e.target.value); setGroup(null) }} />
+              </Field>
+            )}
+          </div>
+          {faculty && !catalogError && (
+            <div className="group-grid" role="group" aria-label="Список групп">
+              {loadingGroups ? <Spinner /> : groupsError ? (
+                <div role="alert" className="inline-error">
+                  <p>{groupsError}</p>
+                  <Button onClick={() => setGroupRetry((x) => x + 1)}><Icon name="refresh" /> Повторить</Button>
+                </div>
+              ) : filtered.length === 0 ? <Empty>Группы не найдены</Empty> : filtered.map((g) => (
+                <button key={g.value} type="button" disabled={busy} aria-pressed={group?.value === g.value}
+                  onClick={() => { setGroup(g); setQ(g.label) }}>
+                  {g.label}
+                  {group?.value === g.value && <Icon name="check" />}
+                </button>
+              ))}
             </div>
           )}
+          <Button variant="primary" className="submit" disabled={!group || busy} onClick={submit}>
+            {busy ? 'Получаю ссылку…' : group ? 'Получить календарь группы ' + group.label : 'Получить календарь'}
+            {busy ? <Spinner /> : <Icon name="arrow" className="h-5 w-5" />}
+          </Button>
         </Card>
-
-        {result && (
-          <Card delay={.1}>
-            <div className="mb-3 flex items-center justify-between gap-3">
-              <h2 className="text-lg font-semibold text-white">Группа {result.label}</h2>
-              <button className="text-xs text-slate-400 hover:text-white" onClick={reset}>другая группа</button>
-            </div>
-            <div className="glass-soft flex items-center gap-2 p-3">
-              <code className="min-w-0 flex-1 truncate text-xs text-slate-300">{result.url}</code>
-              <button className="btn-ghost !px-3" onClick={() => copy(result.url)}><Icon name="copy" /></button>
-            </div>
-            <div className="mt-3 flex flex-wrap gap-2">
-              <a className="btn-primary" href={result.webcal}><Icon name="calendar" /> Добавить в Apple Calendar</a>
-              <a className="btn-ghost" href={result.url}><Icon name="download" /> .ics</a>
-            </div>
-            <p className="mt-3 text-xs text-slate-500">
-              Подпишись один раз — расписание обновляется само. Первые пары появятся в течение пары минут.
-            </p>
-          </Card>
-        )}
-
-        <p className="text-center text-xs text-slate-500">
-          <Link to="/login" className="hover:text-slate-300">Вход для администратора</Link>
-        </p>
-      </motion.div>
-    </div>
+      ) : (
+        <Card className="join-panel">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2>Группа {result.label}</h2>
+            <button type="button" className="text-link" onClick={reset}>Сменить группу</button>
+          </div>
+          <div className="copy-row">
+            <code>{result.url}</code>
+            <button type="button" className="theme-btn" aria-label="Скопировать ссылку" onClick={() => copy(result.url)}>
+              <Icon name="copy" />
+            </button>
+          </div>
+          <a className="btn-primary submit" href={result.webcal}>Добавить в Apple Calendar <Icon name="out" /></a>
+          <a className="btn-ghost w-full mt-2" href={result.url}><Icon name="download" /> Скачать файл .ics</a>
+          <p className="mt-4 note">Подписка обновляется автоматически. Первая загрузка может занять несколько минут. Скачанный файл не обновляется.</p>
+        </Card>
+      )}
+    </PublicPage>
   )
 }

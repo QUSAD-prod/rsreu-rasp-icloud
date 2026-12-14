@@ -3,8 +3,21 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="theme-color" content="#070b18" />
-    <title>Расписание РГРТУ</title>
+    <meta name="theme-color" content="#030305" />
+    <meta name="color-scheme" content="dark light" />
+    <script>
+      (() => {
+        let theme
+        try { theme = localStorage.getItem('rsreu_theme') } catch {}
+        if (theme !== 'light' && theme !== 'dark') {
+          theme = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+        }
+        document.documentElement.dataset.theme = theme
+        if (theme === 'light') document.querySelector('meta[name="theme-color"]').content = '#f3f6ff'
+      })()
+    </script>
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <title>Расписание радика · РГРТУ | QUSAD.prod</title>
   </head>
   <body>
     <div id="root"></div>

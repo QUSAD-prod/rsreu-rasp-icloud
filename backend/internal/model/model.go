@@ -66,10 +66,10 @@ func (s *Settings) Normalize() error {
 		}
 		return v
 	}
-	s.WindowBack = clamp(s.WindowBack, 0, 365, 30)
+	s.WindowBack = clamp(s.WindowBack, 0, 365, 0)
 	s.WindowForward = clamp(s.WindowForward, 1, 365, 30)
 	s.RequestTimeoutSec = clamp(s.RequestTimeoutSec, 5, 120, 25)
-	s.Retries = clamp(s.Retries, 0, 6, 3)
+	s.Retries = clamp(s.Retries, 0, 6, 0)
 	s.AlarmMinutes = clamp(s.AlarmMinutes, 0, 240, 0)
 	if s.ArchiveRetentionDays < 0 {
 		s.ArchiveRetentionDays = 0
